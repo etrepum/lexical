@@ -45,6 +45,7 @@ const everyOption: Record<keyof YCollabConfig, keyof YCollabInput> = {
   layoutUpgrade: 'layoutUpgrade',
   onYStatus: 'onYStatus',
   root: 'root',
+  rootState: 'rootState',
   schemaVersion: 'schemaVersion',
   selfCheck: 'selfCheck',
   selfCheckSample: 'selfCheckSample',
@@ -101,7 +102,7 @@ test('a YCollabInput with only its required keys configures the extension; the i
     'schemaVersion',
     'synced',
   ]);
-  expect(Object.keys(everyOption)).toHaveLength(10);
+  expect(Object.keys(everyOption)).toHaveLength(11);
   expect(Object.keys(configRequired)).toHaveLength(8);
   const input: YCollabInput = {
     doc: createYDoc(),

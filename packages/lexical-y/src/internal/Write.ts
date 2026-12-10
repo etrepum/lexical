@@ -21,6 +21,7 @@ import {
 } from '@y/y';
 import {
   $getNodeByKey,
+  $getRoot,
   $getSelection,
   $isElementNode,
   $isLexicalNode,
@@ -79,6 +80,7 @@ import {
   groupAttrsOf,
   groupItemFields,
   type GroupSpec,
+  hasArrayHole,
   INLINE_PREFIX,
   isMergeableText,
   isSetStateConfig,
@@ -612,6 +614,13 @@ export class Writer {
         if (childrenChanged(node as ElementNode)) {
           plan.structural.add(key);
         }
+        const prev = prevMap.get(key);
+        if (
+          roles.state.rootState &&
+          (prev === undefined || prev.__state !== node.getLatest().__state)
+        ) {
+          plan.attrs.add(key);
+        }
         continue;
       }
       // A paragraph a read made around text in a quote that holds
@@ -881,6 +890,10 @@ export class Writer {
       }
     }
     for (const key of plan.attrs) {
+      if (key === 'root') {
+        this.$writeRootState(state.root, $getRoot());
+        continue;
+      }
       const y = state.yByKey.get(key);
       const node = $getNodeByKey(key);
       if (
@@ -5784,6 +5797,34 @@ export class Writer {
     return attrOfIn(this.view, marker, GROUP_KEY) === gtype
       ? (attrsOfIn(this.view, marker) as Attrs)
       : null;
+  }
+
+  /**
+   * The root's NodeState as `s:<key>` attributes of the shared root, where
+   * the binding stores it (see YBindingOptions.rootState). The root's other
+   * fields are not stored.
+   */
+  $writeRootState(y: YNode, root: ElementNode): void {
+    const desired: Attrs = {};
+    $stateAttrs(root, desired, '', true);
+    const state = root.getLatest().__state;
+    if (state !== undefined && hasArrayHole(state.toJSON())) {
+      // Stored as null, which a reader's parse can turn into another value:
+      // the author applies what readers parse (see storedHoles).
+      this.holed.add('root');
+    }
+    const current = attrsOfIn(this.view, y) as Attrs;
+    // Sorted, so that equal states write the same items (a seed's bytes).
+    for (const k of Object.keys(desired).sort()) {
+      if (!equalValue(current[k], desired[k])) {
+        setAttrIn(this.view, y, k, desired[k], this.tr);
+      }
+    }
+    for (const k of Object.keys(current).sort()) {
+      if (k.startsWith(STATE_PREFIX) && !(k in desired)) {
+        deleteAttrIn(this.view, y, k, this.tr);
+      }
+    }
   }
 
   $writeNodeAttrs(y: YNode, node: LexicalNode): void {

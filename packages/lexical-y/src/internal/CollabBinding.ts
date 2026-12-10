@@ -209,6 +209,13 @@ export interface YCollabOptions {
    * @defaultValue `Y_DEFAULTS.history` (`{captureTimeout: 500}`)
    */
   readonly history?: {readonly captureTimeout: number} | false;
+  /**
+   * Store the root's NodeState in the document, so that it reaches every
+   * client. Left off, it stays on the editor that set it, for an app that
+   * shares it itself. Every client of a document needs the same setting.
+   * @defaultValue `false`
+   */
+  readonly rootState?: boolean;
 }
 
 /** @experimental A binding's collaborative undo (see {@link YCollabBinding}). */

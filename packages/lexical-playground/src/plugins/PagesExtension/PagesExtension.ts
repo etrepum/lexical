@@ -19,6 +19,7 @@ import {
   $isRangeSelection,
   $onUpdate,
   $setSelection,
+  COLLABORATION_TAG,
   COMMAND_PRIORITY_LOW,
   defineExtension,
   DELETE_CHARACTER_COMMAND,
@@ -711,7 +712,7 @@ export const PagesExtension = defineExtension({
             // CSS dimensions and triggers a full page resize.
             editor.registerMutationListener(
               RootNode,
-              (_mutations, {prevEditorState}) => {
+              (_mutations, {prevEditorState, updateTags}) => {
                 const change = $getStateChange(
                   editor.read('latest', $getRoot),
                   editor.read(prevEditorState, $getRoot),
@@ -723,7 +724,11 @@ export const PagesExtension = defineExtension({
                 updatePageDimensions();
                 const [pageState, _prevPageState] = change;
                 if (!pageState) {
-                  destroyPageStructure();
+                  // A collaborator who turned paged mode off unwraps the
+                  // pages itself, and that change arrives too.
+                  if (!updateTags.has(COLLABORATION_TAG)) {
+                    destroyPageStructure();
+                  }
                 } else {
                   resizePages();
                 }

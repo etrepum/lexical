@@ -23,6 +23,7 @@ import {
   $createTextNode,
   $getEditor,
   $getNodeByKey,
+  $getRoot,
   $getSelection,
   $getWritableNodeState,
   $isDecoratorNode,
@@ -72,6 +73,7 @@ import {
   $nodeAttrs,
   $schemaJSON,
   $setTextFields,
+  $stateAttrs,
   $textAttrs,
   $wrapperAttrs,
   type Attrs,
@@ -91,6 +93,7 @@ import {
   GROUP_KEY,
   groupItemFields,
   type GroupSpec,
+  hasArrayHole,
   hasOwn,
   INLINE_PREFIX,
   isUnsafeKey,
@@ -523,6 +526,9 @@ export class Reader {
   private $readFullInner(cs: CS, el: ElementNode): void {
     this.fresh.add(cs.y);
     this.rebuilt.add(cs);
+    if (cs.y === this.state.root) {
+      this.$readRootState();
+    }
     if (cs.kind === 'i') {
       this.$setChildren(
         el,
@@ -692,6 +698,9 @@ export class Reader {
     const fullReads = new Set<CS>();
     for (const [y, keys] of attrKeys) {
       if (y === state.root) {
+        if ([...keys].some(k => k.startsWith(STATE_PREFIX))) {
+          this.$readRootState();
+        }
         continue;
       }
       if (y.name === MARKER) {
@@ -2676,6 +2685,50 @@ export class Reader {
     );
   }
 
+  /**
+   * Give the root the NodeState the shared root stores (`s:<key>`
+   * attributes), where the binding stores it (see YBindingOptions.rootState).
+   */
+  private $readRootState(): void {
+    const state = this.state;
+    if (!state.rootState) {
+      return;
+    }
+    const attrs = state.root.getAttrs() as Attrs;
+    const stored: Attrs = {};
+    for (const k in attrs) {
+      if (k.startsWith(STATE_PREFIX)) {
+        stored[k] = attrs[k];
+      }
+    }
+    const root = $getRoot();
+    const shown: Attrs = {};
+    // Not strict, as a stored node's comparison (see $applyNodeAttrs).
+    $stateAttrs(root, shown, '', true, false);
+    const now = root.getLatest().__state;
+    if (
+      stableStringify(shown) !== stableStringify(stored) ||
+      // A hole, which the stored null shows as (see hasArrayHole): what a
+      // reader's parse makes of it is shown.
+      (now !== undefined && hasArrayHole(now.toJSON()))
+    ) {
+      // A value the editor's StateConfig cannot parse: as a stored node's
+      // (see $updateStored), the root keeping the NodeState it had (which
+      // $restoreNode does not restore), from a copy (the root's writable
+      // NodeState is reset in place).
+      const was = now === undefined ? undefined : now.toJSON().$;
+      try {
+        $applyRootState(stored);
+      } catch (error) {
+        this.noteUnreadable(root.getType(), error);
+        root.getWritable().__state = undefined;
+        if (was !== undefined) {
+          $setStateInOrder(root, was as Attrs);
+        }
+      }
+    }
+  }
+
   private $applyNodeAttrs(node: LexicalNode, y: YNode, placed = true): void {
     if (storedTypeOf(y) !== node.getType()) {
       // Replaced in place by a node of another type: same shared node.
@@ -3738,6 +3791,18 @@ function $restoreNode(node: LexicalNode, was: Record<string, unknown>): void {
     }
   }
   Object.assign(writable, was);
+}
+
+/**
+ * Give the root the NodeState `attrs` (its `s:<key>` attributes) store, as a
+ * reader shows it (see YBindingOptions.rootState).
+ */
+export function $applyRootState(attrs: Attrs): void {
+  const json = joinSetMembersInJSON(
+    nodeJSONFromAttrs('root', attrs),
+    $getEditor(),
+  );
+  $setStateInOrder($getRoot(), (json.$ as Attrs | undefined) || {});
 }
 
 /**

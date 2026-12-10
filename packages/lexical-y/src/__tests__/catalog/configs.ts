@@ -49,6 +49,9 @@ export const CONFIG_DIMENSIONS = {
     'frozen',
   ],
 
+  /** The binding's `rootState` option: root NodeState stored or not. */
+  rootState: ['off', 'on'],
+
   /** The reader's `schemaVersion` against the writer's. */
   schemaVersion: ['equal', 'older', 'newer'],
 
@@ -73,6 +76,7 @@ export const DEFAULT_CONFIG: CatalogConfig = {
   marks: 'none',
   onError: 'rethrow',
   readOnly: 'none',
+  rootState: 'off',
   schemaVersion: 'equal',
   updates: 'discrete',
 };

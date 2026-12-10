@@ -225,6 +225,8 @@ export type YBindingOptions = {
   // only). Left out: read only, plus UNSUPPORTED_CONFIG_WARNING
   // 'missing-layout-upgrade' for such a document.
   layoutUpgrade?: YLayoutUpgradeHandle | null,
+  // Store the root's NodeState in the document (default false).
+  readonly rootState?: boolean,
   // Inexact: a later release may add options, each one optional.
   ...
 };
@@ -377,6 +379,7 @@ export type YCollabInput = {
   readonly selfCheck?: boolean | null,
   readonly selfCheckSample?: number | null,
   readonly convert?: boolean,
+  readonly rootState?: boolean,
   ...
 };
 
@@ -399,6 +402,7 @@ export type YCollabConfig = {
   // Required at build (the extension throws without it): a function, or
   // null where the app reads the yStatus output signal.
   onYStatus?: ((status: YStatus) => void) | null,
+  readonly rootState?: boolean,
   // Inexact: a field a later release adds is optional (see above).
   ...
 };
@@ -496,6 +500,7 @@ export type YCollabOptions = {
   readonly onStatus: (status: YStatus) => void,
   readonly root?: string,
   readonly history?: {readonly captureTimeout: number} | false,
+  readonly rootState?: boolean,
 };
 export interface YHistory {
   undo(): boolean;

@@ -491,6 +491,11 @@ document keeps its earlier records and adds `lexical-y:4`. Nothing records
 - **Any other name** is not the binding's: it reads by the plain-value
   rules, and the binding never writes, changes or deletes an item of it.
   Text typed next to such an item takes the value the name has there.
+- **Root NodeState.** With the `rootState` option, the root's NodeState is
+  stored as root attributes `s:<key>` (a set-valued state as member entries
+  `s:<key>\u001f<member>`), with the values of node attributes. A reader
+  without the option, this release's or an earlier one's, ignores them and
+  never deletes them, so they need no layout record.
 - **Reading a layout 3 document.** A document that records layout 3 opens
   read only (`'older'`) and is shown by the same reader: its flat NodeState
   items have no ends, so they read as unpaired values, which is how layout

@@ -241,6 +241,8 @@ export class Peer {
     readonly withBlockIds: boolean = WITH_BLOCK_IDS,
     /** Yjs garbage collection (products use Yjs's default, on). */
     readonly gc: boolean = WITH_GC,
+    /** The binding's `rootState` (see YBindingOptions). */
+    readonly rootState: boolean = false,
   ) {
     this.doc = createYDoc(null, {gc});
     this.doc.clientID = clientID;
@@ -258,6 +260,7 @@ export class Peer {
       // The binding's warnings go to the editor's onWarn (above). The tests
       // turn the self-check on (it is off by default), so that a mismatch
       // fails them (expectConverged); benchmarks measure without it.
+      rootState,
       selfCheck: process.env.LEXICAL_Y_BENCH !== '1',
       withBlockIds,
     });
@@ -369,6 +372,7 @@ export async function setup(
     prepare?: (editor: LexicalEditor) => void;
     withBlockIds?: boolean;
     gc?: boolean;
+    rootState?: boolean;
   } = {},
 ): Promise<Setup> {
   const net: Network = {
@@ -387,6 +391,7 @@ export async function setup(
         options.prepare,
         options.withBlockIds,
         options.gc,
+        options.rootState,
       ),
   );
   const [a] = peers;
@@ -471,6 +476,7 @@ export async function freshReader(
     from.prepare,
     from.withBlockIds,
     from.gc,
+    from.rootState,
   );
   Y.applyUpdate(peer.doc, Y.encodeStateAsUpdate(from.doc), 'load');
   peer.binding.initialize();
@@ -600,6 +606,7 @@ export function createBoundEditor(
     withBlockIds?: boolean;
     /** The binding's schemaVersion (default 1). */
     schemaVersion?: number;
+    rootState?: boolean;
   },
 ): {editor: LexicalEditor; binding: YBinding; start: () => () => void} {
   if (!(config.withBlockIds ?? WITH_BLOCK_IDS)) {
@@ -611,6 +618,7 @@ export function createBoundEditor(
     });
     const binding = new YBinding(editor, doc, {
       onStatus: null,
+      rootState: config.rootState,
       schemaVersion: config.schemaVersion ?? 1,
       selfCheck: config.selfCheck,
     });
@@ -622,6 +630,7 @@ export function createBoundEditor(
         configExtension(YCollabExtension, {
           doc,
           onYStatus: null,
+          rootState: config.rootState,
           schemaVersion: config.schemaVersion ?? 1,
           selfCheck: config.selfCheck,
         }),

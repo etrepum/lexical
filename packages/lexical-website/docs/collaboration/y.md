@@ -354,6 +354,7 @@ left out, and the `@lexical/y-collab-status` rule of
 | `selfCheck` | `false` | Reads every local write (and every container a remote change rebuilt) back from Yjs and compares it with the editor; a mismatch is a `'@lexical/y/self-check'` [warning](#warnings). A debugging aid: turn it on in tests and development builds. |
 | `selfCheckSample` | `1` | The fraction of changes the self-check samples: local writes, and remote changes (where a sampled check that finds the editor differing from the shared content also reads those containers again). |
 | `convert` | `false` | Initialize even when a `@lexical/yjs` root has content. |
+| `rootState` | `false` | Store the root's NodeState (document metadata such as a page setup) in the document, so that every client, a fresh reader and undo get it. Left off, it stays on the editor that set it, for an app that shares it itself. Every client of a document, and the headless helpers' config, need the same setting. |
 
 Only a client's own edits are written. A client that loads a document or
 applies a collaborator's change writes nothing back. The binding's refresh
@@ -1867,9 +1868,12 @@ not merge as a user might expect:
   a later update. A slot set while the binding is read only, on a node that
   cannot hold stored slots, is not written, and the re-read of what that
   update changed removes it.
-- **NodeState on the root** is not stored and does not reach other clients:
-  it stays on the editor that set it. An app that keeps document metadata
-  there shares it itself.
+- **NodeState on the root** is not stored and does not reach other clients
+  unless the binding's `rootState` option is on: it stays on the editor that
+  set it. An app that keeps document metadata there turns `rootState` on, or
+  shares it itself. Offline recovery compares and replays blocks only: a
+  change of root NodeState made in a copy whose epoch moved is not reported
+  by `describeUnsyncedEdits` and is not replayed.
 - **Text inserted inside a marked range.** A NodeState value on text (a
   comment id, a suggestion id) is a pair around its characters, so text a
   collaborator inserts inside the range at the same time shows the value

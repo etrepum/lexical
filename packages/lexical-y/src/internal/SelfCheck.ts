@@ -533,6 +533,7 @@ export function checkContainer(
       () => {
         const freshState = new State(fresh, state.doc, state.root);
         freshState.blockIds = state.blockIds;
+        freshState.rootState = state.rootState;
         const reader = new Reader(freshState, () => null);
         let el: ElementNode;
         if (cs.y === state.root) {
@@ -546,7 +547,8 @@ export function checkContainer(
           $getRoot().append(el);
         }
         reader.$readFull(freshState.newCS(cs.y, el.getKey(), cs.kind), el);
-        read = $deepJSON(el);
+        // The latest version: the read may have set the root's NodeState.
+        read = $deepJSON(el.getLatest());
       },
       {discrete: true},
     );
@@ -570,11 +572,26 @@ export function checkContainer(
   if (state.ids.repeatedIds.size > 0) {
     forgiveRepeatedIds(live as Attrs, read as Attrs, state.ids.repeatedIds);
   }
-  const d = firstDifference(
-    stripGroupText(stripDerived((live as Attrs).children, derived), groupTypes),
-    stripGroupText(stripDerived((read as Attrs).children, derived), groupTypes),
-    `container ${String(cs.key)}`,
-  );
+  const d =
+    firstDifference(
+      stripGroupText(
+        stripDerived((live as Attrs).children, derived),
+        groupTypes,
+      ),
+      stripGroupText(
+        stripDerived((read as Attrs).children, derived),
+        groupTypes,
+      ),
+      `container ${String(cs.key)}`,
+    ) ??
+    // The root's NodeState, where the binding stores it.
+    (cs.y === state.root && state.rootState
+      ? firstDifference(
+          (live as Attrs).$,
+          (read as Attrs).$,
+          `container ${String(cs.key)} NodeState`,
+        )
+      : null);
   return d === null ? [] : [d];
 }
 
@@ -866,6 +883,7 @@ export function $followUpDifference(
         for (const [start, stop] of parts) {
           const freshState = new State(editor, state.doc, state.root);
           freshState.blockIds = state.blockIds;
+          freshState.rootState = state.rootState;
           const reader = new Reader(freshState, () => null);
           let el: ElementNode;
           if (cs.y === state.root) {

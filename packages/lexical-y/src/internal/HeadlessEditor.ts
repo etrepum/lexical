@@ -93,6 +93,11 @@ export interface HeadlessYConfig {
   /** The name of the shared root (default `'lexical-y'`). */
   root?: string;
   /**
+   * Whether the root's NodeState is stored in the document, as the clients'
+   * `rootState` sets it (default false).
+   */
+  rootState?: boolean;
+  /**
    * Required: called with every warning, as a `LexicalWarning` (the same
    * ones `editYState`'s result lists): the binding's (`@lexical/y/...`
    * codes), the editor's (it replaces an `onWarn` of the extensions; other
@@ -529,6 +534,7 @@ export function openHeadlessYEditor(
       // refuse a read-only document with a typed error.
       onStatus: null,
       root: doc.get(options.root || DEFAULT_ROOT_NAME),
+      rootState: options.rootState,
       schemaVersion: options.schemaVersion,
       selfCheck: options.selfCheck,
     });

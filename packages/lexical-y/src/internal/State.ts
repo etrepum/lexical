@@ -198,6 +198,11 @@ export class State {
   blockIds: ((node: LexicalNode) => boolean) | null = null;
   /** BlockIdExtension's $getBlockById, where `blockIds` is set. */
   blockIdHolder: ((id: string) => LexicalNode | null) | null = null;
+  /**
+   * Whether the root's NodeState is stored, as `s:<key>` attributes of the
+   * shared root (see YBindingOptions.rootState).
+   */
+  rootState = false;
   /** Block ids as stored, for the nodes a read gave one. */
   readonly ids = new BlockIdIndex(this);
   constructor(
@@ -227,13 +232,14 @@ export class State {
 
   /**
    * A new state for `doc` and `root` with this one's configuration (what the
-   * binding sets when it starts: `blockIds`, `blockIdHolder`), which writes
+   * binding sets when it starts: `blockIds`, `blockIdHolder`, `rootState`), which writes
    * what this one would write.
    */
   configuredLike(doc: Doc, root: YNode): State {
     const state = new State(this.editor, doc, root);
     state.blockIds = this.blockIds;
     state.blockIdHolder = this.blockIdHolder;
+    state.rootState = this.rootState;
     return state;
   }
 

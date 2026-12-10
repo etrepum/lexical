@@ -90,11 +90,12 @@ export function catalogAppExtension(
 /** The headless config of the same app. */
 export function catalogHeadlessConfig(
   config: Pick<CatalogConfig, 'blockIds'> &
-    Partial<Pick<CatalogConfig, 'marks'>> = DEFAULT_CONFIG,
+    Partial<Pick<CatalogConfig, 'marks' | 'rootState'>> = DEFAULT_CONFIG,
   extra: Partial<HeadlessYConfig> = {},
 ): HeadlessYConfig {
   return {
     extensions: [catalogAppExtension(config)],
+    rootState: config.rootState === 'on',
     schemaVersion: 1,
     ...extra,
     onWarn: extra.onWarn ?? null,
@@ -105,7 +106,7 @@ export function catalogHeadlessConfig(
 export function seedShapes(
   shapes: readonly NodeShape[],
   config: Pick<CatalogConfig, 'blockIds'> &
-    Partial<Pick<CatalogConfig, 'marks'>> = DEFAULT_CONFIG,
+    Partial<Pick<CatalogConfig, 'marks' | 'rootState'>> = DEFAULT_CONFIG,
 ): Uint8Array {
   return seedYState(catalogHeadlessConfig(config), () => $appendShapes(shapes));
 }
@@ -135,7 +136,7 @@ export interface BoundEditor {
 export function bindFresh(
   state: Uint8Array,
   config: Pick<CatalogConfig, 'blockIds' | 'dom' | 'doc' | 'onError'> &
-    Partial<Pick<CatalogConfig, 'marks'>>,
+    Partial<Pick<CatalogConfig, 'marks' | 'rootState'>>,
   mode: BindMode,
   /**
    * Runs on the editor before the binding's first read (an app's own
@@ -218,6 +219,7 @@ export function bindFresh(
     mount(editor);
     binding = new YBinding(editor, doc, {
       onStatus: null,
+      rootState: config.rootState === 'on',
       schemaVersion,
       selfCheck: true,
     });
@@ -233,6 +235,7 @@ export function bindFresh(
           configExtension(YCollabExtension, {
             doc,
             onYStatus: null,
+            rootState: config.rootState === 'on',
             schemaVersion,
             selfCheck: true,
             synced: mode === 'extension',
@@ -351,7 +354,7 @@ export function snapshot(editor: LexicalEditor): Snapshot {
 export function freshSnapshot(
   state: Uint8Array,
   config: Pick<CatalogConfig, 'blockIds'> &
-    Partial<Pick<CatalogConfig, 'marks'>> = DEFAULT_CONFIG,
+    Partial<Pick<CatalogConfig, 'marks' | 'rootState'>> = DEFAULT_CONFIG,
   schemaVersion = 1,
 ): Snapshot {
   return readYState(

@@ -231,6 +231,9 @@ export function getCollabYSession(
           // playground's relay does not migrate stored documents: one below
           // the floor stays read only.
           configExtension(YCollabExtension, {
+            // The page setup is NodeState on the root: stored, so that
+            // every collaborator gets it.
+            rootState: true,
             selfCheck: import.meta.env?.MODE !== 'production',
           }),
         ],
@@ -269,6 +272,7 @@ export function getCollabYSession(
                 BlockIdExtension,
               ],
               onWarn: () => {},
+              rootState: true,
               schemaVersion: SCHEMA_VERSION,
             },
             endpoint: WEBSOCKET_ENDPOINT,

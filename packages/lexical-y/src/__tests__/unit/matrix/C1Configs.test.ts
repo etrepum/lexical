@@ -9,8 +9,8 @@
 // Contract C1 over the remaining configuration dimensions: marks
 // (MarkStateExtension, a mark flavor of the app's own), batched updates, an
 // IME composition open while changes arrive, `onError` that logs (with an
-// update listener that throws), and a reader whose schemaVersion is newer
-// than the writer's. In each, the bound editor makes local edits from the
+// update listener that throws), a reader whose schemaVersion is newer
+// than the writer's, and root NodeState stored (`rootState`). In each, the bound editor makes local edits from the
 // core op catalog and receives a peer's change; once settled it shows what
 // a fresh readYState of its own document shows, and its derived fields
 // match an editor without collab.
@@ -25,6 +25,8 @@ import {
   $isTextNode,
   $setCompositionKey,
   $setSelection,
+  $setState,
+  createState,
   type LexicalNode,
   TextNode,
 } from 'lexical';
@@ -79,7 +81,20 @@ const VARIANTS: Variant[] = [
   {config: {composing: 'yes'}, name: 'IME composing'},
   {config: {onError: 'log'}, name: 'onError logs, a transform throws'},
   {config: {schemaVersion: 'newer'}, name: 'newer reader', schemaVersion: 2},
+  {config: {rootState: 'on'}, name: 'root NodeState stored'},
 ];
+
+/** Document metadata an app keeps on the root (a page setup). */
+const rootMeta = createState('catalog_root_meta', {
+  parse: v => (v !== null && typeof v === 'object' ? v : null),
+});
+
+/** Sets the root's NodeState, where the config stores it. */
+function $setRootMeta(config: CatalogConfig, value: object): void {
+  if (config.rootState === 'on') {
+    $setState($getRoot(), rootMeta, value);
+  }
+}
 
 function $texts(): TextNode[] {
   const out: TextNode[] = [];
@@ -127,6 +142,7 @@ async function runCell(
   const seed = seedYState(catalogHeadlessConfig(config), () => {
     $appendShapes(shapes);
     $markSome(config, 'c1');
+    $setRootMeta(config, {by: 'seed', size: 'A4'});
   });
   let thrown = false;
   const b: BoundEditor = bindFresh(
@@ -189,6 +205,7 @@ async function runCell(
           op.$run(rand);
           if (i === 0) {
             $markSome(config, 'c2');
+            $setRootMeta(config, {by: 'local', size: 'Letter'});
           }
         },
         config.updates === 'batched' ? {} : {discrete: true},
@@ -209,6 +226,7 @@ async function runCell(
       if (t !== undefined) {
         t.spliceText(0, 0, 'peer ');
       }
+      $setRootMeta(config, {by: 'peer'});
     },
     {writer: null},
   );
@@ -247,7 +265,7 @@ const DOCS: NodeShape[][] = [
 ];
 const MODES: BindMode[] = ['binding', 'extension'];
 
-describe('C1 over marks, batching, IME, onError and schema versions', () => {
+describe('C1 over marks, batching, IME, onError, schema versions and root NodeState', () => {
   VARIANTS.forEach((variant, v) => {
     DOCS.forEach((shapes, i) => {
       for (const mode of MODES) {

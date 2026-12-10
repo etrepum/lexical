@@ -114,6 +114,7 @@ export function createYBinding(
       }
     },
     root: doc.get(options.root ?? Y_DEFAULTS.root),
+    rootState: options.rootState,
     schemaVersion: options.schemaVersion,
   });
   let stopBinding = () => {};
@@ -202,6 +203,9 @@ export function yCollab(options: YCollabOptions) {
     layoutUpgrade: createYServerLayoutUpgrade(),
     onYStatus: options.onStatus,
     root: options.doc.get(options.root ?? Y_DEFAULTS.root),
+    // Only when set: an undefined would replace what another config of the
+    // extension set.
+    ...(options.rootState === undefined ? {} : {rootState: options.rootState}),
     schemaVersion: options.schemaVersion,
     synced: options.synced,
   });

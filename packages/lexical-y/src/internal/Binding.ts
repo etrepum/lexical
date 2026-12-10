@@ -139,6 +139,7 @@ import {
   registerBindingOrigins,
 } from './RawWrites';
 import {
+  $applyRootState,
   $applyStoredAttrs,
   $unstoredWrapperTextFields,
   Reader,
@@ -149,6 +150,7 @@ import {
   $isWrapper,
   $nodeAttrs,
   $setTextFields,
+  $stateAttrs,
   type Attrs,
   canStoreAs,
   deriveStorageKind,
@@ -161,6 +163,8 @@ import {
   type Pin,
   PIN_PREFIX,
   RUN_END,
+  stableStringify,
+  STATE_PREFIX,
   type StorageKind,
   storageKindOf,
   withPins,
@@ -835,6 +839,14 @@ export interface YBindingOptions {
    * UNSUPPORTED_CONFIG_WARNING `'missing-layout-upgrade'`.
    */
   layoutUpgrade?: YLayoutUpgradeHandle | null;
+  /**
+   * Store the root's NodeState in the document, so that it reaches every
+   * client, a fresh reader and the undo history (default: false). Left
+   * off, root NodeState stays on the editor that set it, for an app that
+   * shares it itself (D113). Every client of a document needs the same
+   * setting.
+   */
+  readonly rootState?: boolean;
 }
 
 /**
@@ -1240,6 +1252,11 @@ function $staysInLines(
   };
   for (const keys of [plan.lines, plan.inline, plan.attrs]) {
     for (const key of keys) {
+      // The root's NodeState is stored on its own (see
+      // Writer#$writeRootState), apart from every line.
+      if (key === 'root') {
+        continue;
+      }
       if (!inLines(key) && !unchanged(key)) {
         return false;
       }
@@ -2232,6 +2249,11 @@ export class YBinding {
       '@lexical/y: YBinding needs options.onStatus (got %s): a function that shows the user the status (a read-only document holds edits only the editor has), or null where code of your own reads binding.status',
       typeof options.onStatus,
     );
+    invariant(
+      options.rootState === undefined || typeof options.rootState === 'boolean',
+      '@lexical/y: YBinding takes options.rootState as a boolean (got %s): true stores the root NodeState in the document',
+      typeof options.rootState,
+    );
     this._editor = editor;
     this._doc = doc;
     this.options = options;
@@ -2285,6 +2307,7 @@ export class YBinding {
       this._editor,
       '@lexical/extension/BlockId',
     );
+    this.state.rootState = this.options.rootState === true;
     this.state.blockIdHolder =
       blockIds === undefined ? null : id => blockIds.output.$getBlockById(id);
     this.state.blockIds =
@@ -3184,6 +3207,9 @@ export class YBinding {
         this.seer,
       );
       writer.$writeContainer(cs, $getRoot());
+      if (state.rootState) {
+        writer.$writeRootState(root, $getRoot());
+      }
     });
     // The seed's runs still open at their container's end (see
     // Ident.finishSeedRuns).
@@ -5043,6 +5069,12 @@ export class YBinding {
         if ([...keys].some(k => k.startsWith(PIN_PREFIX))) {
           this.loadPins();
         }
+        if (
+          state.rootState &&
+          [...keys].some(k => k.startsWith(STATE_PREFIX))
+        ) {
+          attrKeys.set(type, keys);
+        }
         return;
       }
       const isOurs =
@@ -6109,7 +6141,12 @@ export class YBinding {
           return null;
         }
         if ($isRootNode(node)) {
-          return JSON.stringify(node.getChildrenKeys());
+          // Its NodeState too, where the binding stores it, as stored.
+          const stateAttrs: Attrs = {};
+          if (this.state.rootState) {
+            $stateAttrs(node, stateAttrs, '', true, false);
+          }
+          return stableStringify([node.getChildrenKeys(), stateAttrs]);
         }
         return JSON.stringify($deepJSON(node, null, null, true));
       });
@@ -7950,6 +7987,9 @@ export class YBinding {
                   for (const [key, cs] of state.csByKey) {
                     (cs.kind === 'b' ? all.structural : all.inline).add(key);
                   }
+                  if (state.rootState) {
+                    all.attrs.add('root');
+                  }
                   const rewriter = new Writer(
                     state,
                     new Roles(state),
@@ -8118,6 +8158,9 @@ export class YBinding {
             };
             for (const [key, cs] of state.csByKey) {
               (cs.kind === 'b' ? all.structural : all.inline).add(key);
+            }
+            if (state.rootState) {
+              all.attrs.add('root');
             }
             const rewriter = new Writer(
               state,
@@ -8306,6 +8349,26 @@ export class YBinding {
       return;
     }
     const problems = $checkWrite(writer);
+    // The root's NodeState, where the binding stores it: its `s:` attributes
+    // as written, against the editor's.
+    if (state.rootState && plan.attrs.has('root')) {
+      const stored: Attrs = {};
+      const attrs = state.root.getAttrs() as Attrs;
+      for (const k in attrs) {
+        if (k.startsWith(STATE_PREFIX)) {
+          stored[k] = attrs[k];
+        }
+      }
+      const shown: Attrs = {};
+      this._editor.read(editorState, () =>
+        $stateAttrs($getRoot(), shown, '', true, false),
+      );
+      if (stableStringify(shown) !== stableStringify(stored)) {
+        problems.push(
+          `root NodeState: editor ${stableStringify(shown)} != shared ${stableStringify(stored)}`,
+        );
+      }
+    }
     // A container a follow-up changed in ways that are not written is read
     // again instead, and one whose block ids are being settled is compared
     // once they are.
@@ -9481,6 +9544,12 @@ export class YBinding {
     }
     for (const key of holed) {
       // What every reader parses from what was stored (see storedHoles).
+      if (key === 'root') {
+        const attrs: Attrs = {};
+        $stateAttrs($getRoot(), attrs, '', true);
+        $applyRootState(attrs);
+        continue;
+      }
       const node = $getNodeByKey(key);
       if (node !== null && node.isAttached() && this.state.yByKey.has(key)) {
         $applyStoredAttrs(node, $nodeAttrs(node));

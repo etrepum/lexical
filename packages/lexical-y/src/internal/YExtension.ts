@@ -97,6 +97,8 @@ export interface YCollabInput {
   readonly selfCheck?: boolean | null;
   readonly selfCheckSample?: number | null;
   readonly convert?: boolean;
+  /** See YBindingOptions.rootState (default false). */
+  readonly rootState?: boolean;
 }
 
 /**
@@ -156,6 +158,8 @@ export interface YCollabConfig {
    * output signal instead. See YCollabInput.onYStatus.
    */
   onYStatus?: ((status: YStatus) => void) | null;
+  /** See YBindingOptions.rootState (default false). */
+  readonly rootState?: boolean;
 }
 
 /**
@@ -241,6 +245,7 @@ export const YCollabExtension = defineExtension({
         }
       },
       root: config.root || undefined,
+      rootState: config.rootState,
       schemaVersion: config.schemaVersion,
       selfCheck: config.selfCheck ?? undefined,
       selfCheckSample: config.selfCheckSample ?? undefined,
