@@ -1,0 +1,30 @@
+// The Worker (src/worker/index.ts) serves the API and the WebSockets; the
+// page (index.html, src/client) is served as static assets.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lexical-collab-y",
+  "main": "./src/worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"],
+  },
+  // One Durable Object per record: it relays the record's Yjs updates and
+  // stores them in its own SQLite database.
+  "durable_objects": {
+    "bindings": [{"name": "RECORDS", "class_name": "RecordRoom"}],
+  },
+  "migrations": [{"tag": "v1", "new_sqlite_classes": ["RecordRoom"]}],
+  // The list of records, with each record's name and a text summary for
+  // search. The Durable Objects hold the documents; this is an index of them.
+  // Replace database_id with the id `wrangler d1 create lexical-collab-y`
+  // prints before deploying (local development ignores it).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "lexical-collab-y",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
+}

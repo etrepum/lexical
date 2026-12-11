@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "strict": true,
+    // Lexical's sources need the DOM types and `process`. The Workers
+    // runtime types are imported where they are used, not loaded as
+    // globals: see src/worker/cloudflare-workers.d.ts.
+    "types": ["node"]
+  },
+  "include": ["src/worker", "src/shared", "../../libdefs/globals.d.ts"]
+}

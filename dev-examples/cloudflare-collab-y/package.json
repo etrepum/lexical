@@ -1,0 +1,37 @@
+{
+  "name": "@lexical/dev-cloudflare-collab-y-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "db:migrate": "wrangler d1 migrations apply DB --local",
+    "dev": "pnpm run db:migrate && vite",
+    "build": "tsc && tsc -p tsconfig.worker.json && vite build",
+    "deploy": "pnpm run build && wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@lexical/extension": "workspace:*",
+    "@lexical/plain-text": "workspace:*",
+    "@lexical/rich-text": "workspace:*",
+    "@lexical/y": "workspace:*",
+    "@y/protocols": "1.0.6-rc.1",
+    "@y/websocket": "4.0.0-rc.6",
+    "@y/y": "14.0.0-rc.29",
+    "lexical": "workspace:*",
+    "lib0": "1.0.0-rc.36"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "1.72.0",
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.3",
+    "wrangler": "4.170.0"
+  },
+  "optionalDependencies": {
+    "@rollup/rollup-linux-x64-gnu": "4.63.5",
+    "@rollup/rollup-darwin-arm64": "4.63.5",
+    "@rollup/rollup-win32-x64-msvc": "4.63.5",
+    "@rollup/wasm-node": "4.63.5"
+  }
+}

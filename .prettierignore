@@ -5,6 +5,7 @@
 **/npm/**
 !scripts/npm/**
 **/.output/**
+**/.wrangler/**
 **/.browser-profiles/**
 !scripts/npm/**
 **/__tests__/integration/fixtures/**
