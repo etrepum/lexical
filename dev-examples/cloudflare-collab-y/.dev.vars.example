@@ -1,0 +1,4 @@
+# Local development only: `pnpm run dev` copies this file to .dev.vars,
+# which wrangler and the Vite plugin read. For a deployment, set a long
+# random secret instead: `wrangler secret put SESSION_SECRET`.
+SESSION_SECRET=local-development-only

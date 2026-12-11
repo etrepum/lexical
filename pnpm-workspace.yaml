@@ -54,3 +54,4 @@ allowBuilds:
   protobufjs: false
   spawn-sync: false
   unrs-resolver: false
+  workerd: false

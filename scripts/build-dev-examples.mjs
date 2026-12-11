@@ -55,7 +55,12 @@ const examples = readdirSync(devExamplesDir, {withFileTypes: true})
     entry =>
       entry.isDirectory() &&
       existsSync(path.join(devExamplesDir, entry.name, 'index.html')) &&
-      existsSync(path.join(devExamplesDir, entry.name, 'vite.config.ts')),
+      existsSync(path.join(devExamplesDir, entry.name, 'vite.config.ts')) &&
+      // An example with a Cloudflare Worker needs its server: it is not a
+      // static page the website can serve.
+      !['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'].some(config =>
+        existsSync(path.join(devExamplesDir, entry.name, config)),
+      ),
   )
   .map(entry => entry.name)
   .sort();
