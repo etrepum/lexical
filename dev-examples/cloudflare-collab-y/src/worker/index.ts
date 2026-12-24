@@ -221,9 +221,20 @@ async function handleRecovery(
   session: Session,
 ): Promise<Response> {
   if (request.method === 'GET') {
-    return Response.json(await stub.listRecovery());
+    const entry = new URL(request.url).searchParams.get('entry');
+    if (entry === null) {
+      return Response.json(await stub.listRecovery());
+    }
+    const fields = await stub.readRecovery(entry);
+    return fields === null
+      ? new Response('No such recovery record', {status: 404})
+      : Response.json(fields);
   }
   if (request.method === 'POST') {
+    // A page tries again until it is let in: not as whoever signed in since.
+    if (new URL(request.url).searchParams.get('author') !== session.name) {
+      return new Response('Signed in as someone else', {status: 401});
+    }
     const length = request.headers.get('Content-Length');
     if (length !== null && !(Number(length) <= MAX_RECOVERY_BYTES)) {
       return new Response('Too large', {status: 413});

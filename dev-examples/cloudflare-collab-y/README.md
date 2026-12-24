@@ -68,8 +68,11 @@ storage are available on the Workers Free plan.
   WebSocket message (32 MiB at most), and sends a connecting client everything
   it lacks in one message. Keep records well below that, or split large
   content across several records.
-- An update a client sends is stored as received, so that a part Yjs holds
-  back (it depends on an update the room does not have yet) is stored too.
+- An update that depends on one the room does not have is refused (4400)
+  rather than kept for later. A page never sends one: its answer to the
+  room's first sync step holds everything the room lacks, and the room
+  ignores the updates it gets on a connection before that answer. In turn it
+  sends a connection no changes before it has answered its first sync step.
 - The sockets are hibernatable (`ctx.acceptWebSocket`): an idle room leaves
   memory while its clients stay connected. A wake reads only the room's id and
   flags, and the document (the snapshot and the log, merged with
@@ -118,8 +121,11 @@ barrier and compare-and-set simple.
   holds edits of its own, and the layouts its release reads. The room judges
   it with `checkYSession` before it syncs anything, and sends an admitted page
   its generation (message type 100, after its first sync step), which the page
-  presents when it reconnects. The other verdicts close the socket at once,
-  with a code `@y/websocket` does not reconnect after
+  presents when it reconnects. An update that would change what the room
+  judges pages by (its generation, layouts or required features), or record a
+  schema version newer than the release's, is refused (4400): it would shut
+  every page out, or make its editors read only. The other verdicts close the
+  socket at once, with a code `@y/websocket` does not reconnect after
   (`src/shared/protocol.ts`): 4409 for a page whose document was made against
   another generation, 4426 for a release that cannot read the room (the page
   asks to be reloaded), 4400 for no handshake where one is needed. A
@@ -141,13 +147,15 @@ barrier and compare-and-set simple.
   replica and its generation before it drops them. Until then it uploads the
   same bytes again, also once the user has left the record, and asks before
   the tab closes; an upload the Worker refuses shows the edits as text to
-  copy. The upload is capped at 8 MiB, which the room parses beside its own
+  copy. It names its author, and the Worker takes it only from a session of
+  that name, not from whoever signed in on the page since. The upload is capped at 8 MiB, which the room parses beside its own
   document well within a Durable Object's 128 MB of memory; as it holds the
   document and each field's JSON and text, a record over about 1.5 MiB of
   text cannot hand edits off. Then
   the page opens the record again in a new document. The record page lists,
   under "Recovered edits", the records that hold something the stored base
-  lacks, as text to copy back. A page hands off whenever it wrote, also
+  lacks, as text to copy back (the start of a long one, and the rest on
+  request). A page hands off whenever it wrote, also
   what the room already has: such an upload is acknowledged, and not kept. Edits a migration held back are listed too,
   but kept in the layout they were stored in, which this page does not
   read: an app exports them (`sourceView`) to recover them.
@@ -167,6 +175,11 @@ barrier and compare-and-set simple.
   tunnel that changes the host or scheme needs it to compare against the
   public origin instead. Nor does anything limit how many records a user
   creates: a real app rate-limits that, or lets only some users create.
+- **Validation.** A signed-in user is trusted with a record's content: a
+  client other than the page can write what no editor makes, such as a stored
+  node kind that turns a field read only, as it can delete everything. Where
+  users are not trusted that far, apply an update to a copy of the document
+  first and read it with `readYState` (`@lexical/y/headless`).
 - **Server-side edits.** An import, an integration or an agent can edit a record
   inside its room with `editYState` from `@lexical/y/headless`, applying the
   returned update to the room's document, which stores it and sends it to the

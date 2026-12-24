@@ -80,5 +80,10 @@ export interface RecoveryEntry {
   /** Milliseconds since the epoch. */
   readonly receivedAt: number;
   /** Each field's text as the page showed it (a handoff). */
-  readonly fields: readonly {readonly root: string; readonly text: string}[];
+  readonly fields: readonly {
+    readonly root: string;
+    readonly text: string;
+    /** Whether `text` is only the start: GET .../recovery?entry=<id>. */
+    readonly cut: boolean;
+  }[];
 }

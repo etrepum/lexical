@@ -179,6 +179,9 @@ const TAKEOVER_MS = 180_000;
 /** How many removed clients' clocks the room keeps in memory. */
 const MAX_REMOVED_CLOCKS = 1000;
 
+/** The root attributes where @lexical/y records its schemaVersions. */
+const SCHEMA_RECORD = 'lexical-y-schema:';
+
 /** WebSocket's readyState while open. */
 const WEB_SOCKET_OPEN = 1;
 
@@ -209,6 +212,18 @@ interface Attachment {
    * for a socket from before rooms counted them: none).
    */
   readonly migrations?: number;
+  /**
+   * Whether the room has answered the socket's sync step 1. Until then it
+   * sends the socket no changes: a page takes the room's generation with
+   * that answer, and must hold nothing of the document before it.
+   */
+  readonly synced: boolean;
+  /**
+   * Whether the socket sent its sync step 2: everything its page holds that
+   * the room lacks. An update before that can build on edits the room does
+   * not have yet, and is in the step 2 as well, so it is ignored.
+   */
+  readonly received: boolean;
 }
 
 /** An awareness entry: a client's state (JSON, `'null'` to remove it). */
@@ -556,7 +571,7 @@ export class RecordRoom extends DurableObject<Env> {
     this.sendOn([update]);
   }
 
-  /** Sends stored changes to every socket but `except`. */
+  /** Sends stored changes to every synced socket but `except`. */
   private sendOn(
     updates: readonly Uint8Array[],
     except: WebSocket | null = null,
@@ -566,7 +581,10 @@ export class RecordRoom extends DurableObject<Env> {
         syncProtocol.writeUpdate(encoder, update),
       );
       for (const ws of this.ctx.getWebSockets()) {
-        if (ws !== except) {
+        if (
+          ws !== except &&
+          (ws.deserializeAttachment() as Attachment).synced
+        ) {
           send(ws, message);
         }
       }
@@ -578,56 +596,48 @@ export class RecordRoom extends DurableObject<Env> {
   private applyClientUpdate(ws: WebSocket, update: Uint8Array): void {
     const doc = this.getDoc();
     const changes = this.changes;
-    // Yjs merges held-back structs into the same pendingStructs object, but
-    // replaces its update on every merge. It replaces pendingDs on every
-    // update, so that is compared by content.
-    const pendingUpdate = pendingStructsUpdate(doc);
-    const pendingDs = doc.store.pendingDs;
-    // Pages are admitted against the room's generation (see refusalOf), and
-    // no page's update may move it: the room's own seeds and migrations do.
-    let generation: string | undefined;
+    // Pages are admitted against what describe() reads (see refusalOf), and
+    // no page's update may move it: only the room's own seeds and migrations
+    // do. One that did could shut every page out of the record.
+    let gate: string | undefined;
     this.integrated = [];
     let refused = false;
     try {
       // The room's own failure if it throws (1011), not the page's.
-      generation = this.describe(doc).generation;
+      gate = gateOf(doc, this.describe(doc));
       try {
         applyUpdate(doc, update, CLIENT);
-        if (this.describe(doc).generation !== generation) {
-          throw new Error("Update changes the record's generation");
+        // Everything an update builds on is in the room by now (see
+        // Attachment's `received`). Kept, a part Yjs holds back would be
+        // integrated by someone else's update, or by loading the document,
+        // unchecked.
+        if (holdsBack(doc)) {
+          throw new Error('Update depends on one the room does not have');
+        }
+        if (gateOf(doc, this.describe(doc)) !== gate) {
+          throw new Error('Update changes who can open the record');
         }
       } catch (error) {
         refused = true;
         throw error;
       }
-      // Stored as received, not as the update events give it: they have
-      // only the part Yjs integrated, and a part that waits for an update
-      // the room does not have yet must be stored too.
       if (this.changes !== changes) {
         // Dirty first: the flag is persisted, and a compaction that fails
         // after the update is stored leaves it set.
         this.setDirty(true);
         this.store(update);
-      } else if (
-        pendingStructsUpdate(doc) !== pendingUpdate ||
-        !sameBytes(doc.store.pendingDs, pendingDs)
-      ) {
-        this.store(update);
       }
     } catch (error) {
       this.integrated = [];
-      if (
-        this.changes !== changes ||
-        pendingStructsUpdate(doc) !== pendingUpdate ||
-        !sameBytes(doc.store.pendingDs, pendingDs)
-      ) {
+      if (this.changes !== changes || holdsBack(doc)) {
         // Changed in memory but not stored, or stored but not sent on:
-        // forget the document, so that it is loaded again from storage, and
-        // close every other socket, so that every client syncs again
-        // (sending what the room lacks).
+        // forget the document, so that it is loaded again from storage.
         this.doc = null;
         doc.destroy();
-        for (const socket of this.ctx.getWebSockets()) {
+        // After a failure to store, close every other socket too, so that
+        // every client syncs again (sending what the room lacks). A refused
+        // update was neither stored nor sent on: the others go on.
+        for (const socket of refused ? [] : this.ctx.getWebSockets()) {
           if (socket !== ws) {
             try {
               socket.close(1011, 'Document reloaded');
@@ -645,13 +655,8 @@ export class RecordRoom extends DurableObject<Env> {
     const integrated = this.integrated;
     this.integrated = [];
     if (integrated.length > 0) {
-      // To the sender too if Yjs held structs back: those this update let it
-      // integrate may be another client's. Otherwise all of it is the
-      // sender's own, which gets its whole update back below.
-      this.sendOn(
-        integrated,
-        pendingUpdate === null && pendingDs === null ? ws : null,
-      );
+      // Not to the sender, which gets its whole update back below.
+      this.sendOn(integrated, ws);
     }
     // The whole update goes back to its sender, which counts it as stored
     // (@y/websocket's sync status), the parts the room already had included.
@@ -1057,6 +1062,12 @@ export class RecordRoom extends DurableObject<Env> {
       }));
   }
 
+  /** A recovery record's fields, their text whole, or null (RPC). */
+  async readRecovery(id: string): Promise<RecoveryEntry['fields'] | null> {
+    const text = this.recordId === null ? null : this.readPart(id, 'text');
+    return text === null ? null : JSON.parse(new TextDecoder().decode(text));
+  }
+
   /** A stored recovery record's part (see storeRecord), or null. */
   private readPart(record: string, part: string): Uint8Array | null {
     const chunks = this.sql
@@ -1081,10 +1092,17 @@ export class RecordRoom extends DurableObject<Env> {
     fields: readonly {readonly root: string; readonly text: string}[],
   ): void {
     const {snapshot, deltas, queue, ...rest} = record;
+    const whole: RecoveryEntry['fields'] = fields.map(({root, text}) => ({
+      cut: false,
+      root,
+      text,
+    }));
     const parts: (readonly [string, Uint8Array])[] = [
       ...(snapshot === null ? [] : [['snapshot', snapshot] as const]),
       ...deltas.map((delta, i) => [`delta:${i}`, delta] as const),
       ...queue.map((update, i) => [`queue:${i}`, update] as const),
+      // The list has only the start of a long text (see readRecovery).
+      ['text', new TextEncoder().encode(JSON.stringify(whole))],
       // The rest, signals' bytes as arrays (none in this example's kinds).
       [
         'record',
@@ -1105,7 +1123,8 @@ export class RecordRoom extends DurableObject<Env> {
       record.receivedAt,
       record.actionable ? 1 : 0,
       JSON.stringify(
-        fields.map(({root, text}) => ({
+        whole.map(({root, text}) => ({
+          cut: text.length > RECOVERY_TEXT_LENGTH,
           root,
           // Not half of a surrogate pair.
           text: text
@@ -1178,8 +1197,10 @@ export class RecordRoom extends DurableObject<Env> {
       left: false,
       migrations: this.migrations,
       name: session.name,
+      received: false,
       session: session.id,
       since: Date.now(),
+      synced: false,
     } satisfies Attachment);
     send(
       ws,
@@ -1248,9 +1269,15 @@ export class RecordRoom extends DurableObject<Env> {
     ws: WebSocket,
     message: ArrayBuffer | string,
   ): Promise<void> {
-    if (typeof message === 'string' || this.isStale(ws)) {
-      // Not a y-websocket message, or one from a page whose document a
-      // migration made stale (closed, its close not handled yet).
+    if (
+      typeof message === 'string' ||
+      ws.readyState !== WEB_SOCKET_OPEN ||
+      this.isStale(ws)
+    ) {
+      // Not a y-websocket message, or one on its way when the room closed
+      // the socket: it can build on one the room did not store, and the page
+      // sends its edits again when it reconnects (or hands them off, if a
+      // migration made its document stale).
       return;
     }
     try {
@@ -1279,9 +1306,19 @@ export class RecordRoom extends DurableObject<Env> {
             ),
             true,
           );
+          ws.serializeAttachment({
+            ...(ws.deserializeAttachment() as Attachment),
+            synced: true,
+          } satisfies Attachment);
+        } else if (step === syncProtocol.messageYjsSyncStep2) {
+          this.applyClientUpdate(ws, decoding.readVarUint8Array(decoder));
+          ws.serializeAttachment({
+            ...(ws.deserializeAttachment() as Attachment),
+            received: true,
+          } satisfies Attachment);
         } else if (
-          step === syncProtocol.messageYjsSyncStep2 ||
-          step === syncProtocol.messageYjsUpdate
+          step === syncProtocol.messageYjsUpdate &&
+          (ws.deserializeAttachment() as Attachment).received
         ) {
           this.applyClientUpdate(ws, decoding.readVarUint8Array(decoder));
         }
@@ -1611,16 +1648,53 @@ function concat(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
   return result;
 }
 
-function pendingStructsUpdate(doc: YDoc): Uint8Array | null {
-  const pending = doc.store.pendingStructs;
-  return pending ? pending.update : null;
-}
-
 function sameBytes(a: Uint8Array | null, b: Uint8Array | null): boolean {
   if (a === null || b === null) {
     return a === b;
   }
   return a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]);
+}
+
+/**
+ * Whether `doc` lacks something it has been given edits on top of: Yjs keeps
+ * those apart until it comes, or integrates them past a gap in their
+ * client's clocks.
+ */
+function holdsBack(doc: YDoc): boolean {
+  const {pendingDs, pendingStructs, skips} = doc.store;
+  return pendingStructs !== null || pendingDs !== null || !skips.isEmpty();
+}
+
+/**
+ * What the room admits pages by, and what makes the page's editors read
+ * only, to compare before and after an update: the description, and the
+ * roots' records of a schema version newer than this release's (or of
+ * none), or of a list format no field here uses. Not whether the fields'
+ * content is valid (see README.md, "What a production server adds").
+ */
+function gateOf(doc: YDoc, room: YRoomDescription): string {
+  const records = ROOTS.flatMap(root =>
+    Object.entries(doc.get(root).getAttrs())
+      .filter(([key, value]) => {
+        if (key.startsWith(SCHEMA_RECORD)) {
+          const version = key.slice(SCHEMA_RECORD.length);
+          return !(
+            /^[1-9]\d*$/.test(version) &&
+            Number(version) <= SCHEMA_VERSION &&
+            value === true
+          );
+        }
+        return key.startsWith('lexical-y-owned-lines:');
+      })
+      .map(([key]) => `${root} ${key}`),
+  );
+  return JSON.stringify([
+    room.generation,
+    room.layouts,
+    room.requires,
+    room.unreadable,
+    records.sort(),
+  ]);
 }
 
 /** Why a connection may not join the room (null: it may). */

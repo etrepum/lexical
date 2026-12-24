@@ -72,7 +72,7 @@ const REFUSALS = new Set([400, 403, 404, 405, 409, 413, 507]);
 
 /** A recovery upload the Worker refused (see REFUSALS): not tried again. */
 class RefusedUpload extends Error {}
-/** A recovery upload without a session: tried again once signed in. */
+/** A recovery upload without its author's session: tried again with one. */
 class SignedOutUpload extends Error {}
 
 /** Whether the open record holds edits the room has not confirmed. */
@@ -193,7 +193,13 @@ function showAccount(session: Session | null): void {
   if (session !== null) {
     const signOut = h('button', {textContent: 'Sign out', type: 'button'});
     signOut.addEventListener('click', () => {
-      if (!mayLeave()) {
+      if (
+        pendingHandoffs > 0 && !hasUnsentEdits()
+          ? !window.confirm(
+              `Some of your edits are not saved yet: they will be once ${session.name} signs in again, if this page stays open. Sign out anyway?`,
+            )
+          : !mayLeave()
+      ) {
         return;
       }
       fetch('/api/session', {method: 'DELETE'})
@@ -453,7 +459,7 @@ function openRecord(id: string): () => void {
       .then(async response => {
         // Only the latest answer is shown.
         if (response.ok && current === request) {
-          showRecovered(recovered, await response.json());
+          showRecovered(recovered, id, await response.json());
         }
       })
       .catch(error => {
@@ -478,6 +484,7 @@ function openRecord(id: string): () => void {
 
 function showRecovered(
   section: HTMLElement,
+  id: string,
   entries: readonly RecoveryEntry[],
 ): void {
   section.replaceChildren();
@@ -520,12 +527,49 @@ function showRecovered(
             h('strong', {
               textContent: labelOf(field.root),
             }),
-            h('pre', {textContent: field.text}),
+            ...recoveredText(id, entry, field),
           ),
         ),
       ),
     ),
   );
+}
+
+/** A recovered field's text, with a button for the rest if it was cut. */
+function recoveredText(
+  id: string,
+  entry: RecoveryEntry,
+  field: RecoveryEntry['fields'][number],
+): HTMLElement[] {
+  const text = h('pre', {textContent: field.text});
+  if (!field.cut) {
+    return [text];
+  }
+  const hint = h('p', {className: 'hint'});
+  const more = h('button', {textContent: 'Show all', type: 'button'});
+  hint.append('Only the start is shown. ', more);
+  more.addEventListener('click', () => {
+    fetch(`/api/records/${id}/recovery?entry=${encodeURIComponent(entry.id)}`)
+      .then(async response => {
+        if (!response.ok) {
+          throw new Error(`${response.status} ${response.statusText}`);
+        }
+        const fields: RecoveryEntry['fields'] = await response.json();
+        const whole = fields.find(({root}) => root === field.root);
+        if (whole === undefined) {
+          throw new Error('No such field');
+        }
+        text.textContent = whole.text;
+        hint.remove();
+      })
+      .catch(error => {
+        hint.replaceChildren(
+          `The rest could not be loaded (${String(error)}). `,
+          more,
+        );
+      });
+  });
+  return [text, hint];
 }
 
 function labelOf(root: string): string {
@@ -564,6 +608,8 @@ function connectRecord(
   let closed = false;
   // Set once the page closes this connection.
   let disposed = false;
+  /** Whose edits the page holds: who it connects as. */
+  let author = currentSession === null ? '' : currentSession.name;
   const editors: LexicalEditorWithDispose[] = [];
   const collabs: YCollabBinding[] = [];
   const handshake = (): YHandshake => {
@@ -730,6 +776,10 @@ function connectRecord(
         fetch('/api/session')
           .then(response => (response.ok ? response.json() : null))
           .then((session: Session | null) => {
+            if (disposed) {
+              // The user left the record meanwhile.
+              return;
+            }
             if (session === null) {
               connection.replaceChildren(
                 'Still signed out: sign in again in another tab, then ',
@@ -738,6 +788,7 @@ function connectRecord(
               return;
             }
             showAccount(session);
+            author = session.name;
             awareness.setLocalStateField('color', colorOf(session.id));
             awareness.setLocalStateField('name', session.name);
             provider.connect();
@@ -849,7 +900,7 @@ function connectRecord(
           if (!disposed) {
             connection.textContent = `Saving your edits failed (${String(error)}${
               error instanceof SignedOutUpload
-                ? ': sign in again in another tab'
+                ? `: sign in as ${author} in another tab`
                 : ''
             }); trying again…`;
           }
@@ -862,10 +913,8 @@ function connectRecord(
       if (disposed) {
         // The record's view is gone: the edits are shown apart.
         showNotice(
-          noticed
-            ? `Your edits to a record could not be saved (${String(error)}): copy them from the notice above.`
-            : `Your edits to a record could not be saved (${String(error)}). Copy them from here:`,
-          noticed ? [] : upload.fields,
+          `Your edits to a record could not be saved (${String(error)}). Copy them from here:`,
+          upload.fields,
         );
       }
       throw error;
@@ -874,11 +923,14 @@ function connectRecord(
     }
   };
   const uploadOnce = async (body: string) => {
-    const response = await fetch(`/api/records/${id}/recovery`, {
-      body,
-      headers: {'Content-Type': 'application/json'},
-      method: 'POST',
-    });
+    const response = await fetch(
+      `/api/records/${id}/recovery?author=${encodeURIComponent(author)}`,
+      {
+        body,
+        headers: {'Content-Type': 'application/json'},
+        method: 'POST',
+      },
+    );
     if (!response.ok) {
       const message = `${response.status} ${response.statusText}`;
       throw response.status === 401
@@ -996,8 +1048,8 @@ function renderCursors(
           place(highlight, rect, origin, color);
         }
       }
-      const rect = caret === null ? null : caret.getClientRects()[0];
-      if (rect !== undefined && rect !== null) {
+      const rect = caret === null ? null : caretRect(caret);
+      if (rect !== null) {
         const mark = h(
           'div',
           {className: 'remote-caret'},
@@ -1008,6 +1060,31 @@ function renderCursors(
       }
     });
   }
+}
+
+/** Where to draw a caret at `caret`, a collapsed range. */
+function caretRect(caret: Range): DOMRect | null {
+  const rects = caret.getClientRects();
+  if (rects.length > 0) {
+    return rects[0];
+  }
+  // Between two nodes, such as on a blank line after a line break, a range
+  // has no box: the start of the node after it, or the end of the one before.
+  const {childNodes} = caret.startContainer;
+  const next = childNodes[caret.startOffset];
+  const previous = childNodes[caret.startOffset - 1];
+  const node = next || previous;
+  if (!node) {
+    return null;
+  }
+  const range = caret.cloneRange();
+  range.selectNode(node);
+  const boxes = range.getClientRects();
+  if (boxes.length === 0) {
+    return null;
+  }
+  const box = next ? boxes[0] : boxes[boxes.length - 1];
+  return new DOMRect(next ? box.left : box.right, box.top, 0, box.height);
 }
 
 function place(
