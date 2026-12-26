@@ -16,7 +16,11 @@ import {
   buildEditorFromExtensions,
   getExtensionDependencyFromEditor,
 } from '@lexical/extension';
-import {createDOMRange, createRectsFromDOMRange} from '@lexical/selection';
+import {
+  $trimTextContentFromAnchor,
+  createDOMRange,
+  createRectsFromDOMRange,
+} from '@lexical/selection';
 import {
   createYDoc,
   parseYGeneration,
@@ -32,6 +36,9 @@ import {Awareness} from '@y/protocols/awareness';
 import {WebsocketProvider} from '@y/websocket';
 import {
   $createTextNode,
+  $getRoot,
+  $getSelection,
+  $isRangeSelection,
   COMMAND_PRIORITY_HIGH,
   defineExtension,
   INSERT_LINE_BREAK_COMMAND,
@@ -41,6 +48,7 @@ import {
   type LexicalEditorWithDispose,
   LineBreakNode,
   mergeRegister,
+  RootNode,
 } from 'lexical';
 import * as decoding from 'lib0/decoding';
 
@@ -53,6 +61,7 @@ import {
   type Session,
   SESSION_NAME_LENGTH,
 } from '../shared/fields';
+import {mayCreate, mayEdit, ROLES} from '../shared/policy';
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
@@ -211,7 +220,7 @@ function showAccount(session: Session | null): void {
         })
         .catch(error => console.error('Not signed out:', error));
     });
-    account.append(`Signed in as ${session.name} `, signOut);
+    account.append(`Signed in as ${session.name} (${session.role}) `, signOut);
   }
 }
 
@@ -222,6 +231,11 @@ function showSignIn(): void {
     placeholder: 'Your name',
     required: true,
   });
+  const role = h(
+    'select',
+    {ariaLabel: 'Role'},
+    ...ROLES.map(one => h('option', {textContent: one.label, value: one.role})),
+  );
   const error = h('p', {className: 'error'});
   const form = h(
     'form',
@@ -229,12 +243,13 @@ function showSignIn(): void {
     h('h1', {textContent: 'Who are you?'}),
     h('p', {
       textContent:
-        'Your name is shown to the others beside your cursor. There is no password: this demo trusts it.',
+        'Your name is shown to the others beside your cursor, and your role decides what the server lets you change. There is no password: this demo trusts both.',
     }),
     h(
       'div',
       {className: 'toolbar'},
       name,
+      role,
       h('button', {textContent: 'Continue', type: 'submit'}),
     ),
     error,
@@ -242,7 +257,7 @@ function showSignIn(): void {
   form.addEventListener('submit', event => {
     event.preventDefault();
     fetch('/api/session', {
-      body: JSON.stringify({name: name.value}),
+      body: JSON.stringify({name: name.value, role: role.value}),
       headers: {'Content-Type': 'application/json'},
       method: 'POST',
     })
@@ -267,7 +282,11 @@ function showList(): () => void {
     placeholder: 'Search names and summaries',
     type: 'search',
   });
-  const create = h('button', {textContent: 'New record', type: 'button'});
+  const create = h('button', {
+    hidden: currentSession === null || !mayCreate(currentSession.role),
+    textContent: 'New record',
+    type: 'button',
+  });
   const rows = h('tbody');
   const error = h('p', {className: 'error'});
   app.append(
@@ -610,6 +629,8 @@ function connectRecord(
   let disposed = false;
   /** Whose edits the page holds: who it connects as. */
   let author = currentSession === null ? '' : currentSession.name;
+  /** What they may change: the fields shown editable. */
+  const role = currentSession === null ? 'viewer' : currentSession.role;
   const editors: LexicalEditorWithDispose[] = [];
   const collabs: YCollabBinding[] = [];
   const handshake = (): YHandshake => {
@@ -690,6 +711,7 @@ function connectRecord(
       doc,
       fields,
       () => closed,
+      mayEdit(role, field.root),
     );
     const collab = getExtensionDependencyFromEditor(editor, YCollabExtension)
       .output.collab;
@@ -788,6 +810,11 @@ function connectRecord(
               return;
             }
             showAccount(session);
+            if (session.role !== role && !hasUnsentEdits()) {
+              // Other fields may be editable now.
+              reopen();
+              return;
+            }
             author = session.name;
             awareness.setLocalStateField('color', colorOf(session.id));
             awareness.setLocalStateField('name', session.name);
@@ -833,6 +860,22 @@ function connectRecord(
           );
         },
       );
+    } else if (code === CLOSE_CODES.refusedEdit) {
+      // The page's document holds the refused edit, and later ones on top
+      // of it, and Yjs cannot take one back out: the page opens the record
+      // again in a new document, and shows the text it had apart.
+      const kept = FIELDS.map((field, i) => ({
+        root: field.root,
+        text: collabs[i].freeze().text,
+      })).filter(({root, text}) => mayEdit(role, root) && text.trim() !== '');
+      showNotice(
+        `An edit was not accepted: ${reason}. The record is shown again as the server has it, without your edits since. ${
+          kept.length === 0 ? '' : 'What you had:'
+        }`,
+        kept,
+      );
+      hasUnsentEdits = () => false;
+      reopen();
     } else if (code === CLOSE_CODES.refuseLayout) {
       showClosed('This page is out of date for this record: reload the page.');
     } else {
@@ -1122,6 +1165,7 @@ function createFieldEditor(
   doc: ReturnType<typeof createYDoc>,
   container: HTMLElement,
   isClosed: () => boolean,
+  allowed: boolean,
 ): {
   editor: LexicalEditorWithDispose;
   element: HTMLElement;
@@ -1143,7 +1187,11 @@ function createFieldEditor(
   );
   const showStatus = (value: YStatus) => {
     status.textContent =
-      value.kind === 'readonly' ? `read only (${value.cause.code})` : '';
+      value.kind === 'readonly'
+        ? `read only (${value.cause.code})`
+        : allowed
+          ? ''
+          : 'read only for you';
   };
   const editor = buildEditorFromExtensions(
     defineExtension({
@@ -1159,10 +1207,18 @@ function createFieldEditor(
           synced: false,
         }),
       ],
+      // What the user may not change stays read only (the binding restores
+      // this once it has read the document). The room checks each edit.
+      editable: allowed,
       name: `@lexical/dev-cloudflare-collab-y/${field.root}`,
       onWarn: warning => console.warn(`[${field.root}]`, warning),
       register: fieldEditor =>
-        field.singleLine ? registerSingleLine(fieldEditor) : () => {},
+        mergeRegister(
+          field.singleLine ? registerSingleLine(fieldEditor) : () => {},
+          field.maxLength !== null
+            ? registerMaxLength(fieldEditor, field.maxLength)
+            : () => {},
+        ),
     }),
   );
   // The binding keeps the editor non-editable until it has read the
@@ -1207,6 +1263,29 @@ function registerSingleLine(editor: LexicalEditor): () => void {
       node.replace($createTextNode(' '));
     }),
   );
+}
+
+/**
+ * Keeps what the user types or pastes within `maxLength`, so that the room
+ * does not have to refuse it (see policy.ts).
+ */
+function registerMaxLength(
+  editor: LexicalEditor,
+  maxLength: number,
+): () => void {
+  return editor.registerNodeTransform(RootNode, root => {
+    const size = root.getTextContentSize();
+    const before = editor.read(editor.getEditorState(), () =>
+      $getRoot().getTextContentSize(),
+    );
+    const selection = $getSelection();
+    // Another user's edit can take the field past its limit: only what makes
+    // it longer is cut.
+    const excess = size - Math.max(maxLength, before);
+    if (excess > 0 && $isRangeSelection(selection) && selection.isCollapsed()) {
+      $trimTextContentFromAnchor(editor, selection.anchor, excess);
+    }
+  });
 }
 
 window.addEventListener('hashchange', route);

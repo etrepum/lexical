@@ -14,6 +14,8 @@ import {PlainTextExtension} from '@lexical/plain-text';
 import {RichTextExtension} from '@lexical/rich-text';
 import {type AnyLexicalExtensionArgument} from 'lexical';
 
+import {type Role} from './policy';
+
 /**
  * The version of the fields' node classes and their stored fields. Bump it
  * when a field's extensions add, remove or change a node class, so that a
@@ -30,24 +32,29 @@ export interface FieldDefinition {
   readonly extensions: readonly AnyLexicalExtensionArgument[];
   /** A one-line field: Enter does nothing. */
   readonly singleLine: boolean;
+  /** The longest text it holds, in UTF-16 code units (null: any). */
+  readonly maxLength: number | null;
 }
 
 export const FIELDS: readonly FieldDefinition[] = [
   {
     extensions: [PlainTextExtension],
     label: 'Name',
+    maxLength: 100,
     root: 'name',
     singleLine: true,
   },
   {
     extensions: [RichTextExtension],
     label: 'Description',
+    maxLength: null,
     root: 'description',
     singleLine: false,
   },
   {
     extensions: [RichTextExtension],
     label: 'Notes',
+    maxLength: null,
     root: 'notes',
     singleLine: false,
   },
@@ -91,6 +98,8 @@ export interface Session {
   readonly id: string;
   /** What the user typed: shown beside their cursor and their edits. */
   readonly name: string;
+  /** What they may do (see policy.ts). */
+  readonly role: Role;
 }
 
 /** The longest name a session keeps, in UTF-16 code units. */

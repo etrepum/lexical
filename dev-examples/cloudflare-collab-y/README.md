@@ -14,8 +14,14 @@ collaboratively with `@lexical/y` (Yjs 14), served by a Cloudflare Worker:
   writes the record's name and a text summary (the first 200 characters of
   its description) to D1, which the list page searches. Its "changed" time
   is that write's, so a record a migration rewrote (below) moves up too.
-- **Sign-in is a name.** The page asks who you are, and the Worker trusts the
-  answer: it keeps it in a signed cookie (for 30 days), and every route but
+- **The server decides which edits it accepts.** Each user has a role (every
+  field, notes only, or read only), and fields have rules (a name is one line
+  of at most 100 characters). The rules are in one file
+  (`src/shared/policy.ts`), and the room applies them to every edit before it
+  stores it or sends it on, whatever client sent it. See
+  [Accepting edits](#accepting-edits).
+- **Sign-in is a name and a role.** The page asks for both, and the Worker
+  trusts the answer: it keeps it in a signed cookie (for 30 days), and every route but
   sign-in needs one. Signing out ends that tab's connections; another tab's
   stay open until they reconnect. Each field shows the other users' cursors
   and selections, labelled with their names.
@@ -39,7 +45,8 @@ for local use only) to `.dev.vars` if there is none, applies the D1 migrations
 to a local database, then starts Vite with the Cloudflare plugin, which runs
 the Worker and its Durable Objects in `workerd` beside the page. Open the
 printed URL in two browsers (or a private window: the session is a cookie),
-sign in with two names, create a record, and edit it in both. Local
+sign in with two names, create a record, and edit it in both. Sign in as a
+contributor or a viewer to see fields you may not change. Local
 `workerd` delivers a close that a room sends to a socket other than the one
 whose message it is handling several seconds late
 ([workers-sdk#17191](https://github.com/cloudflare/workers-sdk/issues/17191)),
@@ -165,21 +172,60 @@ barrier and compare-and-set simple.
   it). An app prunes them once it no longer needs them (a base only serves to judge whether a record holds
   anything new).
 
+## Accepting edits
+
+For every update a socket sends, the room (`RecordRoom.checkEdit`):
+
+1. applies it to its document in memory, and lists the fields it wrote to, from
+   the items it inserted and deleted;
+2. checks that the sender's role may change each of them (`mayEdit`);
+3. reads each changed field headlessly (`readYState`), which fails if the
+   editors would open it read only (a node type they do not know, a stored form
+   they cannot read, a newer schema version), and checks the text against the
+   field's rules (`refusalOfContent`).
+
+Only then is the update stored and sent on. Otherwise the room drops its copy
+of the document, loads it again from storage, and closes the sender's socket
+alone: with 4422 and a reason for a role or a rule, with 4400 for an update no
+page sends.
+
+- **A page rarely meets a refusal.** It shows the fields its user may not
+  change read only, and cuts what is typed past a limit. That is for the user's
+  sake: the room does not rely on it. A refusal still reaches an honest page
+  when two users' edits each keep a rule and break it together, such as
+  two offline pages that each add 60 characters to a name.
+- **A refused page starts over.** Yjs cannot take an edit back out of a
+  document, so the page opens the record again in a new one, and shows the
+  reason and the text it had, to copy from. The unit is the update: after
+  working offline, a page sends all its edits as one, and one refusal refuses
+  them all.
+- **A field can end up breaking a rule** that was added after it was written.
+  A rule accepts an edit that does not make it worse, or nobody could repair
+  the field.
+- **What it costs.** The room reads each changed field whole on every update,
+  about one per keystroke. From the keystroke to the room's answer took 6 ms
+  with 10 KB of text in the field and 25 ms with 200 KB, in local `workerd`; a
+  Durable Object handles one update at a time. For long fields with many
+  writers, check roles on every update, and content less often (when an editor
+  publishes, say).
+
+This decides whether an edit enters the shared document at all. Where people
+review changes after they are made, use
+[suggestions](../../packages/lexical-website/docs/collaboration/suggestions.md), or publish a
+copy of the record that only some roles may update.
+
 ## What a production server adds
 
 - **Authentication.** The name prompt (`src/worker/session.ts`) stands in for
   a real sign-in: put yours there. The rest of the example needs only a
-  session's id and display name. This is also where an app checks whether the
-  user may open a record: here every signed-in user opens every record. The
+  session's id, display name and role. A real app looks the role up, for each
+  record, rather than ask for it, and checks whether the user may open the
+  record: here every signed-in user opens every record. A socket keeps the
+  role it connected with, so close a user's sockets when it changes. The
   Worker takes only requests whose `Origin` is the URL it sees, so a proxy or
   tunnel that changes the host or scheme needs it to compare against the
-  public origin instead. Nor does anything limit how many records a user
-  creates: a real app rate-limits that, or lets only some users create.
-- **Validation.** A signed-in user is trusted with a record's content: a
-  client other than the page can write what no editor makes, such as a stored
-  node kind that turns a field read only, as it can delete everything. Where
-  users are not trusted that far, apply an update to a copy of the document
-  first and read it with `readYState` (`@lexical/y/headless`).
+  public origin instead. Nor does anything limit how many records an
+  editor creates: a real app rate-limits that.
 - **Server-side edits.** An import, an integration or an agent can edit a record
   inside its room with `editYState` from `@lexical/y/headless`, applying the
   returned update to the room's document, which stores it and sends it to the

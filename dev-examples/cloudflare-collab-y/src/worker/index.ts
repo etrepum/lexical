@@ -18,6 +18,7 @@
 import type {Request as WorkersRequest} from '@cloudflare/workers-types';
 
 import {INDEX_TEXT_LENGTH, isRecordId, type Session} from '../shared/fields';
+import {isRole, mayCreate, mayEditAny} from '../shared/policy';
 import {CLOSE_CODES} from '../shared/protocol';
 import {type Env} from './env';
 import {SESSION_HEADER} from './RecordRoom';
@@ -95,6 +96,9 @@ export default {
           : listRecords(env, q);
       }
       if (request.method === 'POST') {
+        if (!mayCreate(session.role)) {
+          return new Response('Only an editor creates records', {status: 403});
+        }
         const id = crypto.randomUUID();
         await room(env, id).create(id);
         return Response.json({id}, {status: 201});
@@ -182,24 +186,23 @@ async function handleSession(
       : Response.json(session);
   }
   if (request.method === 'POST') {
-    let name: string | null = null;
-    // A name and little else: anyone can post here.
+    let session: Session | null = null;
+    // A name, a role and little else: anyone can post here.
     const body = await readCapped(request, 4096);
     try {
-      name =
-        body === null
-          ? null
-          : sessionName(
-              (JSON.parse(new TextDecoder().decode(body)) as {name?: unknown})
-                .name,
-            );
+      const {name, role} = JSON.parse(
+        new TextDecoder().decode(body ?? undefined),
+      ) as {name?: unknown; role?: unknown};
+      const checked = sessionName(name);
+      if (checked !== null && isRole(role)) {
+        session = {id: crypto.randomUUID(), name: checked, role};
+      }
     } catch {
-      // Not JSON.
+      // Not JSON, or too long.
     }
-    if (name === null) {
-      return new Response('A name is required', {status: 400});
+    if (session === null) {
+      return new Response('A name and a role are required', {status: 400});
     }
-    const session: Session = {id: crypto.randomUUID(), name};
     return Response.json(session, {
       headers: {
         'Set-Cookie': await sessionCookie(session, env.SESSION_SECRET, secure),
@@ -231,6 +234,9 @@ async function handleRecovery(
       : Response.json(fields);
   }
   if (request.method === 'POST') {
+    if (!mayEditAny(session.role)) {
+      return new Response('A viewer has no edits', {status: 403});
+    }
     // A page tries again until it is let in: not as whoever signed in since.
     if (new URL(request.url).searchParams.get('author') !== session.name) {
       return new Response('Signed in as someone else', {status: 401});

@@ -75,7 +75,16 @@ import {
   type YSessionHandshake,
 } from '@lexical/y/server';
 import * as syncProtocol from '@y/protocols/sync';
-import {applyUpdate, encodeStateAsUpdate, mergeUpdates} from '@y/y';
+import {
+  applyUpdate,
+  encodeStateAsUpdate,
+  findRootTypeKey,
+  Item,
+  iterateStructsByIdSet,
+  mergeUpdates,
+  Node as YNode,
+  type Transaction,
+} from '@y/y';
 import {DurableObject} from 'cloudflare:workers';
 import {$createParagraphNode, $getRoot, type LexicalWarning} from 'lexical';
 import * as decoding from 'lib0/decoding';
@@ -91,6 +100,7 @@ import {
   type Session,
   SUMMARY_FIELD,
 } from '../shared/fields';
+import {isRole, mayEdit, mayEditAny, refusalOfContent} from '../shared/policy';
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
@@ -160,6 +170,12 @@ export const SESSION_HEADER = 'X-Record-Session';
  */
 class PassingFailure extends Error {}
 
+/**
+ * An edit the record does not accept from its sender (see policy.ts): the
+ * socket is closed with 4422 and the message, which the page shows.
+ */
+class RefusedEdit extends Error {}
+
 /** y-protocols' outdatedTimeout: a state not renewed for this long is gone. */
 const OUTDATED_MS = 30_000;
 
@@ -179,9 +195,6 @@ const TAKEOVER_MS = 180_000;
 /** How many removed clients' clocks the room keeps in memory. */
 const MAX_REMOVED_CLOCKS = 1000;
 
-/** The root attributes where @lexical/y records its schemaVersions. */
-const SCHEMA_RECORD = 'lexical-y-schema:';
-
 /** WebSocket's readyState while open. */
 const WEB_SOCKET_OPEN = 1;
 
@@ -190,10 +203,11 @@ const CLIENT = Symbol('client');
 
 /** What each socket keeps across hibernation. */
 interface Attachment {
-  /** The signed-in user's session id (see SESSION_HEADER). */
-  readonly session: string;
-  /** Their name, which the socket's presence carries. */
-  readonly name: string;
+  /**
+   * The signed-in user (see SESSION_HEADER). Kept while the socket is open:
+   * an app that takes a role away closes the user's sockets too.
+   */
+  readonly session: Session;
   /**
    * The socket's awareness client, from the `client` parameter of its URL
    * (the page passes its awareness client id), or null without one.
@@ -241,6 +255,13 @@ function headlessConfig(field: FieldDefinition) {
     root: field.root,
     schemaVersion: SCHEMA_VERSION,
   };
+}
+
+/** The text of `field` in the document at `state`; throws if unreadable. */
+function fieldText(state: Uint8Array, field: FieldDefinition): string {
+  return readYState(state, headlessConfig(field), () =>
+    $getRoot().getTextContent(),
+  );
 }
 
 function syncMessage(write: (encoder: encoding.Encoder) => void): Uint8Array {
@@ -392,7 +413,8 @@ export class RecordRoom extends DurableObject<Env> {
     return this.doc!;
   }
 
-  private loadDoc(): void {
+  /** The stored document (the snapshot and the log), or null. */
+  private readStored(): Uint8Array | null {
     const chunks = this.sql
       .exec<{data: ArrayBuffer}>('SELECT data FROM snapshot ORDER BY seq')
       .toArray()
@@ -402,7 +424,11 @@ export class RecordRoom extends DurableObject<Env> {
       .toArray()
       .map(row => new Uint8Array(row.data));
     const parts = chunks.length > 0 ? [concat(chunks), ...updates] : updates;
-    const stored = parts.length > 0 ? mergeUpdates(parts) : null;
+    return parts.length > 0 ? mergeUpdates(parts) : null;
+  }
+
+  private loadDoc(): void {
+    const stored = this.readStored();
     // createYDoc(stored) rather than applying the stored state to an empty
     // document: it shows what the document that encoded the state showed,
     // a struct integrated across a clock gap included. It also turns
@@ -604,9 +630,9 @@ export class RecordRoom extends DurableObject<Env> {
     let refused = false;
     try {
       // The room's own failure if it throws (1011), not the page's.
-      gate = gateOf(doc, this.describe(doc));
+      gate = gateOf(this.describe(doc));
       try {
-        applyUpdate(doc, update, CLIENT);
+        const roots = applyAndListRoots(doc, update);
         // Everything an update builds on is in the room by now (see
         // Attachment's `received`). Kept, a part Yjs holds back would be
         // integrated by someone else's update, or by loading the document,
@@ -614,9 +640,14 @@ export class RecordRoom extends DurableObject<Env> {
         if (holdsBack(doc)) {
           throw new Error('Update depends on one the room does not have');
         }
-        if (gateOf(doc, this.describe(doc)) !== gate) {
+        if (gateOf(this.describe(doc)) !== gate) {
           throw new Error('Update changes who can open the record');
         }
+        this.checkEdit(
+          doc,
+          roots,
+          (ws.deserializeAttachment() as Attachment).session,
+        );
       } catch (error) {
         refused = true;
         throw error;
@@ -664,6 +695,56 @@ export class RecordRoom extends DurableObject<Env> {
       ws,
       syncMessage(encoder => syncProtocol.writeUpdate(encoder, update)),
     );
+  }
+
+  /**
+   * Throws unless the record accepts what an update left in `doc`: the
+   * sender may change every root it wrote to, each still reads as its field
+   * (its nodes are ones the editors know, stored as they store them), and
+   * the field's rules hold (see policy.ts). `doc` holds the update already,
+   * and nothing else does: applyClientUpdate drops it on a refusal.
+   *
+   * It reads each changed field whole, on every update: see README.md for
+   * what that costs.
+   */
+  private checkEdit(
+    doc: YDoc,
+    roots: ReadonlySet<string | null>,
+    session: Session,
+  ): void {
+    if (roots.size === 0) {
+      return;
+    }
+    for (const root of roots) {
+      if (root === null) {
+        // Nothing of it is left to see or to check.
+        if (!mayEditAny(session.role)) {
+          throw new RefusedEdit('You may not change this record');
+        }
+        continue;
+      }
+      const field = FIELDS.find(one => one.root === root);
+      if (field === undefined) {
+        throw new Error(`Update writes to an unknown root (${root})`);
+      }
+      if (!mayEdit(session.role, root)) {
+        throw new RefusedEdit(`You may not change ${field.label}`);
+      }
+    }
+    const state = encodeStateAsUpdate(doc);
+    for (const field of FIELDS.filter(({root}) => roots.has(root))) {
+      // Throws if the field would be read only (YHeadlessError): refused
+      // like any update the room cannot use, as no page sends one.
+      const refusal = refusalOfContent({
+        after: fieldText(state, field),
+        before: () => fieldText(this.readStored()!, field),
+        field,
+        session,
+      });
+      if (refusal !== null) {
+        throw new RefusedEdit(refusal);
+      }
+    }
   }
 
   private store(update: Uint8Array): void {
@@ -784,11 +865,7 @@ export class RecordRoom extends DurableObject<Env> {
         return null;
       }
       try {
-        return indexText(
-          readYState(state, headlessConfig(field), () =>
-            $getRoot().getTextContent(),
-          ),
-        );
+        return indexText(fieldText(state, field));
       } catch (error) {
         console.warn(`[${root}] not indexed:`, error);
         return null;
@@ -1196,9 +1273,8 @@ export class RecordRoom extends DurableObject<Env> {
       clock: clientID === null ? 0 : this.lastClock(clientID),
       left: false,
       migrations: this.migrations,
-      name: session.name,
       received: false,
-      session: session.id,
+      session,
       since: Date.now(),
       synced: false,
     } satisfies Attachment);
@@ -1246,7 +1322,7 @@ export class RecordRoom extends DurableObject<Env> {
         other.left ||
         // Closed by the room (its close event not handled yet).
         socket.readyState !== WEB_SOCKET_OPEN ||
-        other.session === session
+        other.session.id === session
       ) {
         continue;
       }
@@ -1337,6 +1413,8 @@ export class RecordRoom extends DurableObject<Env> {
       try {
         if (error instanceof PassingFailure) {
           ws.close(1011, error.message);
+        } else if (error instanceof RefusedEdit) {
+          ws.close(CLOSE_CODES.refusedEdit, error.message);
         } else {
           ws.close(4400, 'Message not applied');
         }
@@ -1408,7 +1486,7 @@ export class RecordRoom extends DurableObject<Env> {
 
   private receiveAwareness(ws: WebSocket, update: Uint8Array): void {
     const attachment = ws.deserializeAttachment() as Attachment;
-    const {clientID, left, name} = attachment;
+    const {clientID, left, session} = attachment;
     if (left) {
       return;
     }
@@ -1436,7 +1514,7 @@ export class RecordRoom extends DurableObject<Env> {
     for (const entry of entries) {
       const state =
         entry.clientID === clientID && entry.state.length <= MAX_PRESENCE_LENGTH
-          ? withName(entry.state, name)
+          ? withName(entry.state, session.name)
           : null;
       if (state === null) {
         // Another client's, one too large to relay to everyone, or a state
@@ -1665,36 +1743,46 @@ function holdsBack(doc: YDoc): boolean {
   return pendingStructs !== null || pendingDs !== null || !skips.isEmpty();
 }
 
-/**
- * What the room admits pages by, and what makes the page's editors read
- * only, to compare before and after an update: the description, and the
- * roots' records of a schema version newer than this release's (or of
- * none), or of a list format no field here uses. Not whether the fields'
- * content is valid (see README.md, "What a production server adds").
- */
-function gateOf(doc: YDoc, room: YRoomDescription): string {
-  const records = ROOTS.flatMap(root =>
-    Object.entries(doc.get(root).getAttrs())
-      .filter(([key, value]) => {
-        if (key.startsWith(SCHEMA_RECORD)) {
-          const version = key.slice(SCHEMA_RECORD.length);
-          return !(
-            /^[1-9]\d*$/.test(version) &&
-            Number(version) <= SCHEMA_VERSION &&
-            value === true
-          );
-        }
-        return key.startsWith('lexical-y-owned-lines:');
-      })
-      .map(([key]) => `${root} ${key}`),
-  );
+/** What the room admits pages by, to compare before and after an update. */
+function gateOf(room: YRoomDescription): string {
   return JSON.stringify([
     room.generation,
     room.layouts,
     room.requires,
     room.unreadable,
-    records.sort(),
   ]);
+}
+
+/**
+ * Applies `update` to `doc` and returns the names of the roots it wrote to
+ * (null for a write whose place is gone: content deleted and collected).
+ */
+function applyAndListRoots(doc: YDoc, update: Uint8Array): Set<string | null> {
+  const roots = new Set<string | null>();
+  const list = (transaction: Transaction) => {
+    // Every item, not only the types Yjs reports as changed: it leaves out
+    // those inside deleted content.
+    for (const ids of [transaction.insertSet, transaction.deleteSet]) {
+      iterateStructsByIdSet(transaction, ids, struct => {
+        roots.add(struct instanceof Item ? rootOf(struct) : null);
+      });
+    }
+  };
+  doc.on('afterTransaction', list);
+  try {
+    applyUpdate(doc, update, CLIENT);
+  } finally {
+    doc.off('afterTransaction', list);
+  }
+  return roots;
+}
+
+function rootOf(item: Item): string | null {
+  let {parent} = item;
+  while (parent instanceof YNode && parent._item !== null) {
+    parent = parent._item.parent;
+  }
+  return parent instanceof YNode ? findRootTypeKey(parent) : null;
 }
 
 /** Why a connection may not join the room (null: it may). */
@@ -1751,9 +1839,9 @@ function parseSession(header: string | null): Session | null {
     const value: unknown =
       header === null ? null : JSON.parse(decodeURIComponent(header));
     if (typeof value === 'object' && value !== null) {
-      const {id, name} = value as Record<string, unknown>;
-      if (typeof id === 'string' && typeof name === 'string') {
-        return {id, name};
+      const {id, name, role} = value as Record<string, unknown>;
+      if (typeof id === 'string' && typeof name === 'string' && isRole(role)) {
+        return {id, name, role};
       }
     }
   } catch {

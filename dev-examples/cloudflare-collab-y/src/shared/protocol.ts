@@ -38,6 +38,12 @@ export const CLOSE_CODES = {
   /** This page's release cannot read the room: reload the page. */
   refuseLayout: 4426,
 
+  /**
+   * The room refused an edit, for the reason it gives (see policy.ts): the
+   * page opens the record again without it.
+   */
+  refusedEdit: 4422,
+
   /** The session ended (signed out, expired): sign in again, reconnect. */
   signedOut: 4401,
   /**

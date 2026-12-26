@@ -6,13 +6,15 @@
  *
  */
 
-// A demo sign-in: the page asks for a name, and the Worker trusts it. The
+// A demo sign-in: the page asks for a name and a role, and the Worker trusts
+// both. The
 // Worker keeps it in a cookie it signs (HMAC-SHA256 with SESSION_SECRET), so
 // that it can check every request without storing sessions. A real app puts
-// its own sign-in here; the rest of the example only needs a session's id
-// and display name.
+// its own sign-in here; the rest of the example only needs a session's id,
+// display name and role.
 
 import {type Session, SESSION_NAME_LENGTH} from '../shared/fields';
+import {isRole} from '../shared/policy';
 
 const COOKIE = 'session';
 const MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
@@ -95,7 +97,7 @@ export async function readSession(
     return null;
   }
   try {
-    const {id, name, expires} = JSON.parse(
+    const {id, name, role, expires} = JSON.parse(
       new TextDecoder().decode(payloadBytes),
     );
     // Signed by this Worker, so as sessionName made it. A cookie kept past
@@ -103,9 +105,10 @@ export async function readSession(
     // clears the browser's).
     return typeof id === 'string' &&
       typeof name === 'string' &&
+      isRole(role) &&
       typeof expires === 'number' &&
       expires > Date.now()
-      ? {id, name}
+      ? {id, name, role}
       : null;
   } catch {
     return null;
@@ -124,6 +127,7 @@ export async function sessionCookie(
         expires: Date.now() + MAX_AGE_SECONDS * 1000,
         id: session.id,
         name: session.name,
+        role: session.role,
       }),
     ),
   );
