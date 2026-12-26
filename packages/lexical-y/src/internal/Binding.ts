@@ -58,6 +58,7 @@ import {
   $hasUpdateTag,
   $isDecoratorNode,
   $isElementNode,
+  $isLineBreakNode,
   $isNodeSelection,
   $isRangeSelection,
   $isRootNode,
@@ -12261,7 +12262,8 @@ function $pointAtAtom(
   if (found !== null) {
     return found;
   }
-  if (lastText !== null) {
+  // (A line break that ends the line starts a blank line: the end is on it.)
+  if (lastText !== null && !$isLineBreakNode(content.getLastChild())) {
     const t = lastText as LexicalNode;
     return {key: t.getKey(), offset: $atomSize(t), type: 'text'};
   }
