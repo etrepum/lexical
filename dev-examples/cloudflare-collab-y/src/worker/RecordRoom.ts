@@ -100,10 +100,17 @@ import {
   type Session,
   SUMMARY_FIELD,
 } from '../shared/fields';
-import {isRole, mayEdit, mayEditAny, refusalOfContent} from '../shared/policy';
+import {
+  isRole,
+  MAX_RECORD_BYTES,
+  mayEdit,
+  mayEditAny,
+  refusalOfContent,
+} from '../shared/policy';
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
+  MESSAGE_SESSION,
   type RecoveryEntry,
   type RecoveryUpload,
 } from '../shared/protocol';
@@ -130,6 +137,10 @@ const LOAD_RETRY_MS = 10_000;
 const MAX_RECOVERY_PER_SESSION = 20;
 /** ...and all sessions together. */
 const MAX_RECOVERY = 200;
+/** The most client ids one update may add items under: a page has a few. */
+const MAX_UPDATE_CLIENTS = 100;
+/** Who the room's own writes are by: not a name a session can have. */
+const ROOM_WRITER = '';
 /** The most fields a recovery upload may list. */
 const MAX_UPLOAD_FIELDS = 100;
 
@@ -149,6 +160,7 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS snapshot (seq INTEGER PRIMARY KEY, data BLOB NOT NULL);
   CREATE TABLE IF NOT EXISTS updates (seq INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL);
+  CREATE TABLE IF NOT EXISTS writers (client TEXT PRIMARY KEY, user TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS bases (generation TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (generation, seq));
   CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, kind TEXT NOT NULL, session TEXT, author TEXT, received_at INTEGER NOT NULL, actionable INTEGER NOT NULL, fields TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS recovery_parts (record TEXT NOT NULL, part TEXT NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (record, part, seq));`;
@@ -255,6 +267,13 @@ function headlessConfig(field: FieldDefinition) {
     root: field.root,
     schemaVersion: SCHEMA_VERSION,
   };
+}
+
+/** A document whose only content is an empty `field`. */
+function seedField(field: FieldDefinition): Uint8Array {
+  return seedYState(headlessConfig(field), () => {
+    $getRoot().append($createParagraphNode());
+  });
 }
 
 /** The text of `field` in the document at `state`; throws if unreadable. */
@@ -405,12 +424,53 @@ export class RecordRoom extends DurableObject<Env> {
       }
       try {
         this.loadDoc();
+        this.seedMissing(this.doc!);
       } catch (error) {
+        // Set by loadDoc, if a field could not be seeded.
+        const doc = this.doc as YDoc | null;
+        this.doc = null;
+        if (doc !== null) {
+          doc.destroy();
+        }
         this.loadFailedAt = Date.now();
         throw new PassingFailure('Document not loaded', {cause: error});
       }
     }
     return this.doc!;
+  }
+
+  /**
+   * Seeds the fields added since the record was created. A generation names
+   * every root, so the record has another one from then on: the document as
+   * it was is stored as the base of the one before, for the pages that hand
+   * off what they hold of it.
+   */
+  private seedMissing(doc: YDoc): void {
+    const present = presentRoots(doc);
+    const missing = FIELDS.filter(({root}) => !present.includes(root));
+    if (missing.length === 0) {
+      return;
+    }
+    const {generation} = this.describe(doc, present);
+    const seeds = missing.map(seedField);
+    const {dirty, logBytes, logRows} = this;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        this.writeBase(generation, encodeStateAsUpdate(doc));
+        for (const seed of seeds) {
+          // Stored like any change the room makes (onUpdate).
+          applyUpdate(doc, seed);
+        }
+      });
+    } catch (error) {
+      // As stored: the transaction was rolled back, maybe its alarm too
+      // (setting one again is harmless).
+      this.dirty = dirty;
+      this.logBytes = logBytes;
+      this.logRows = logRows;
+      this.alarmSet = false;
+      throw error;
+    }
   }
 
   /** The stored document (the snapshot and the log), or null. */
@@ -449,7 +509,11 @@ export class RecordRoom extends DurableObject<Env> {
     }
     let migrated;
     try {
-      migrated = this.migrate(stored, layouts);
+      migrated = this.migrate(
+        stored,
+        layouts,
+        this.describe(doc, presentRoots(doc)).generation,
+      );
     } catch (error) {
       doc.destroy();
       throw error;
@@ -488,10 +552,12 @@ export class RecordRoom extends DurableObject<Env> {
    * nothing needed migrating (nothing is stored). Throws when
    * the migration is refused: nothing is stored, and the room stays as it
    * is (every connection fails) until a release that can migrate it.
+   * `generation` is the stored document's, of the fields it has.
    */
   private migrate(
     stored: Uint8Array,
     layouts: readonly [number, number],
+    generation: string,
   ): Uint8Array | null {
     let prepared;
     try {
@@ -528,18 +594,11 @@ export class RecordRoom extends DurableObject<Env> {
           );
     this.ctx.storage.transactionSync(() => {
       this.writeSnapshot(write.state);
-      this.sql.exec(
-        'DELETE FROM bases WHERE generation = ?',
-        write.base.generation,
-      );
-      chunked(write.base.state).forEach((data, seq) =>
-        this.sql.exec(
-          'INSERT INTO bases (generation, seq, data) VALUES (?, ?, ?)',
-          write.base.generation,
-          seq,
-          data,
-        ),
-      );
+      this.writeBase(write.base.generation, write.base.state);
+      if (generation !== write.base.generation) {
+        // The pages' generation, if this release also adds fields.
+        this.writeBase(generation, write.base.state);
+      }
       if (pending !== null) {
         this.storeRecord(pending, null, null, []);
       }
@@ -554,16 +613,29 @@ export class RecordRoom extends DurableObject<Env> {
     return write.state;
   }
 
-  private describe(doc: YDoc): YRoomDescription {
+  private describe(doc: YDoc, roots = ROOTS): YRoomDescription {
     return describeYRoom(doc, {
       incarnation: this.incarnation,
       inherited: this.inherited,
-      roots: ROOTS,
+      roots,
       seedContract: this.seedContract,
     });
   }
 
-  /** The stored base of `generation` (see migrate), or null. */
+  /** Stores `state` as the base of `generation` (in a transaction). */
+  private writeBase(generation: string, state: Uint8Array): void {
+    this.sql.exec('DELETE FROM bases WHERE generation = ?', generation);
+    chunked(state).forEach((data, seq) =>
+      this.sql.exec(
+        'INSERT INTO bases (generation, seq, data) VALUES (?, ?, ?)',
+        generation,
+        seq,
+        data,
+      ),
+    );
+  }
+
+  /** The stored base of `generation` (see migrate, seedMissing), or null. */
   private readBase(generation: string): Uint8Array | null {
     const chunks = this.sql
       .exec<{data: ArrayBuffer}>(
@@ -576,8 +648,14 @@ export class RecordRoom extends DurableObject<Env> {
   }
 
   private attach(doc: YDoc): void {
-    doc.on('update', (update: Uint8Array, origin: unknown) =>
-      this.onUpdate(update, origin),
+    doc.on(
+      'update',
+      (
+        update: Uint8Array,
+        origin: unknown,
+        _doc: unknown,
+        {insertSet}: Transaction,
+      ) => this.onUpdate(update, origin, insertSet.clients.keys()),
     );
     this.doc = doc;
   }
@@ -586,13 +664,18 @@ export class RecordRoom extends DurableObject<Env> {
    * Every change to the document. One a client sent is stored and sent on
    * by applyClientUpdate; one the room makes (a seed) is stored here.
    */
-  private onUpdate(update: Uint8Array, origin: unknown): void {
+  private onUpdate(
+    update: Uint8Array,
+    origin: unknown,
+    clients: Iterable<number>,
+  ): void {
     this.changes++;
     if (origin === CLIENT) {
       this.integrated.push(update);
       return;
     }
     this.setDirty(true);
+    this.claimClients(clients, ROOM_WRITER);
     this.store(update);
     this.sendOn([update]);
   }
@@ -628,34 +711,37 @@ export class RecordRoom extends DurableObject<Env> {
     let gate: string | undefined;
     this.integrated = [];
     let refused = false;
+    let writers: ReadonlySet<number> = new Set();
+    const {session} = ws.deserializeAttachment() as Attachment;
+    // Only a record stored before the room refused such updates.
+    const held = holdsBack(doc);
     try {
       // The room's own failure if it throws (1011), not the page's.
       gate = gateOf(this.describe(doc));
       try {
-        const roots = applyAndListRoots(doc, update);
+        const {roots, clients} = applyAndList(doc, update);
         // Everything an update builds on is in the room by now (see
         // Attachment's `received`). Kept, a part Yjs holds back would be
         // integrated by someone else's update, or by loading the document,
         // unchecked.
-        if (holdsBack(doc)) {
+        if (!held && holdsBack(doc)) {
           throw new Error('Update depends on one the room does not have');
         }
         if (gateOf(this.describe(doc)) !== gate) {
           throw new Error('Update changes who can open the record');
         }
-        this.checkEdit(
-          doc,
-          roots,
-          (ws.deserializeAttachment() as Attachment).session,
-        );
+        this.checkEdit(doc, roots, clients.size > 0, session);
+        this.checkWriters(clients, session);
+        writers = clients;
       } catch (error) {
-        refused = true;
+        refused = !(error instanceof PassingFailure);
         throw error;
       }
       if (this.changes !== changes) {
         // Dirty first: the flag is persisted, and a compaction that fails
         // after the update is stored leaves it set.
         this.setDirty(true);
+        this.claimClients(writers, session.name);
         this.store(update);
       }
     } catch (error) {
@@ -710,6 +796,7 @@ export class RecordRoom extends DurableObject<Env> {
   private checkEdit(
     doc: YDoc,
     roots: ReadonlySet<string | null>,
+    adds: boolean,
     session: Session,
   ): void {
     if (roots.size === 0) {
@@ -732,18 +819,79 @@ export class RecordRoom extends DurableObject<Env> {
       }
     }
     const state = encodeStateAsUpdate(doc);
+    if (adds && state.byteLength > MAX_RECORD_BYTES) {
+      // Not for an update that only deletes, though that can take a few
+      // bytes more at first (Yjs splits the item it deletes from).
+      throw new RefusedEdit('The record is full: delete something first');
+    }
     for (const field of FIELDS.filter(({root}) => roots.has(root))) {
       // Throws if the field would be read only (YHeadlessError): refused
       // like any update the room cannot use, as no page sends one.
       const refusal = refusalOfContent({
         after: fieldText(state, field),
-        before: () => fieldText(this.readStored()!, field),
+        before: () => fieldText(this.readForCheck(), field),
         field,
         session,
       });
       if (refusal !== null) {
         throw new RefusedEdit(refusal);
       }
+    }
+  }
+
+  /**
+   * Throws unless the update's items are the sender's own: Yjs numbers a
+   * client's items, and drops one whose number it knows. So a user who
+   * writes under another's client id, numbers that one has not sent yet,
+   * would make the room drop the other's edits when they come. An id is the
+   * user's who first connects or writes with it.
+   */
+  private checkWriters(clients: ReadonlySet<number>, session: Session): void {
+    if (clients.size > MAX_UPDATE_CLIENTS) {
+      throw new Error('Update writes under too many client ids');
+    }
+    for (const client of clients) {
+      if (this.isOthers(client, session.name)) {
+        throw new RefusedEdit('It holds edits of another user');
+      }
+    }
+  }
+
+  /**
+   * Whether `client` is the id of another writer than `user`: users by name,
+   * as this demo knows them (an app has a user id).
+   */
+  private isOthers(client: number, user: string): boolean {
+    try {
+      return this.sql
+        .exec<{user: string}>(
+          'SELECT user FROM writers WHERE client = ?',
+          String(client),
+        )
+        .toArray()
+        .some(row => row.user !== user);
+    } catch (error) {
+      throw new PassingFailure('Client id not checked', {cause: error});
+    }
+  }
+
+  /** Makes the ids `user`'s from now on, those that are no one's yet. */
+  private claimClients(clients: Iterable<number>, user: string): void {
+    for (const client of clients) {
+      this.sql.exec(
+        'INSERT OR IGNORE INTO writers (client, user) VALUES (?, ?)',
+        String(client),
+        user,
+      );
+    }
+  }
+
+  private readForCheck(): Uint8Array {
+    try {
+      return this.readStored()!;
+    } catch (error) {
+      // The room's failure, not the sender's.
+      throw new PassingFailure('Document not read', {cause: error});
     }
   }
 
@@ -926,11 +1074,7 @@ export class RecordRoom extends DurableObject<Env> {
     }
     // Every field is seeded before anything is stored: a field that throws
     // leaves no trace.
-    const seeded = FIELDS.map(field =>
-      seedYState(headlessConfig(field), () => {
-        $getRoot().append($createParagraphNode());
-      }),
-    );
+    const seeded = FIELDS.map(seedField);
     // All or nothing: a room whose creation failed stores nothing.
     // eslint-disable-next-line compat/compat -- Workers have it (flagged here only).
     const incarnation = crypto.randomUUID();
@@ -1262,8 +1406,16 @@ export class RecordRoom extends DurableObject<Env> {
         : closedWebSocket(refusal.code, refusal.reason);
     }
     const {doc, generation} = room;
-    if (clientID !== null && this.clientTaken(clientID, session.id)) {
+    if (
+      clientID !== null &&
+      (this.isOthers(clientID, session.name) ||
+        this.clientTaken(clientID, session.id))
+    ) {
       return closedWebSocket(CLOSE_CODES.clientInUse, 'Client id in use');
+    }
+    if (clientID !== null && mayEditAny(session.role)) {
+      // Before others see the id: what the page writes comes under it.
+      this.claimClients([clientID], session.name);
     }
     const pair = new WebSocketPair();
     const ws = pair[1];
@@ -1287,6 +1439,10 @@ export class RecordRoom extends DurableObject<Env> {
     encoding.writeVarUint(message, MESSAGE_GENERATION);
     encoding.writeVarString(message, generation);
     send(ws, encoding.toUint8Array(message));
+    const who = encoding.createEncoder();
+    encoding.writeVarUint(who, MESSAGE_SESSION);
+    encoding.writeVarString(who, JSON.stringify(session));
+    send(ws, encoding.toUint8Array(who));
     const present = this.presentClients(clientID);
     if (present.length > 0) {
       send(ws, awarenessMessage(present));
@@ -1400,8 +1556,8 @@ export class RecordRoom extends DurableObject<Env> {
         }
       } else if (type === MESSAGE_AWARENESS) {
         this.receiveAwareness(ws, decoding.readVarUint8Array(decoder));
-      } else if (type === MESSAGE_GENERATION) {
-        // The room's own message type: not one a page sends.
+      } else if (type === MESSAGE_GENERATION || type === MESSAGE_SESSION) {
+        // The room's own message types: not ones a page sends.
         throw new Error('Unexpected message');
       } else if (type === MESSAGE_QUERY_AWARENESS) {
         const {clientID} = ws.deserializeAttachment() as Attachment;
@@ -1753,13 +1909,29 @@ function gateOf(room: YRoomDescription): string {
   ]);
 }
 
+/** The roots of ROOTS that `doc` has: not those of fields added since. */
+function presentRoots(doc: YDoc): string[] {
+  return ROOTS.filter(root => {
+    const type = doc.get(root);
+    return type.length > 0 || Object.keys(type.getAttrs()).length > 0;
+  });
+}
+
 /**
  * Applies `update` to `doc` and returns the names of the roots it wrote to
- * (null for a write whose place is gone: content deleted and collected).
+ * (null for a write whose place is gone: content deleted and collected), and
+ * the client ids of the items it added.
  */
-function applyAndListRoots(doc: YDoc, update: Uint8Array): Set<string | null> {
+function applyAndList(
+  doc: YDoc,
+  update: Uint8Array,
+): {clients: Set<number>; roots: Set<string | null>} {
+  const clients = new Set<number>();
   const roots = new Set<string | null>();
   const list = (transaction: Transaction) => {
+    transaction.insertSet.clients.forEach((_ranges, client) => {
+      clients.add(client);
+    });
     // Every item, not only the types Yjs reports as changed: it leaves out
     // those inside deleted content.
     for (const ids of [transaction.insertSet, transaction.deleteSet]) {
@@ -1774,7 +1946,7 @@ function applyAndListRoots(doc: YDoc, update: Uint8Array): Set<string | null> {
   } finally {
     doc.off('afterTransaction', list);
   }
-  return roots;
+  return {clients, roots};
 }
 
 function rootOf(item: Item): string | null {

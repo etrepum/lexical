@@ -18,6 +18,14 @@
 export const MESSAGE_GENERATION = 100;
 
 /**
+ * A message the room sends with it: the session the socket belongs to
+ * (Session, as JSON in a varstring). A page that reconnects can do so as
+ * someone else, or with another role, if the user signed in again in another
+ * tab: its fields follow what the room lets it change.
+ */
+export const MESSAGE_SESSION = 101;
+
+/**
  * Close codes the room ends a session with. @y/websocket does not reconnect
  * after a code in 4400-4499 (it emits `closed` instead).
  */

@@ -73,8 +73,9 @@ storage are available on the Workers Free plan.
   A record's size is bounded by the room instead: it holds the whole document
   in memory (128 MB per isolate), receives a client's first sync in one
   WebSocket message (32 MiB at most), and sends a connecting client everything
-  it lacks in one message. Keep records well below that, or split large
-  content across several records.
+  it lacks in one message. The room refuses edits that take a record past
+  4 MiB (`MAX_RECORD_BYTES`), well below that: split large content across
+  several records.
 - An update that depends on one the room does not have is refused (4400)
   rather than kept for later. A page never sends one: its answer to the
   room's first sync step holds everything the room lacks, and the room
@@ -127,7 +128,9 @@ barrier and compare-and-set simple.
   generation its document was made against (none for a new one), whether it
   holds edits of its own, and the layouts its release reads. The room judges
   it with `checkYSession` before it syncs anything, and sends an admitted page
-  its generation (message type 100, after its first sync step), which the page
+  its generation and its session (message types 100 and 101, after its first
+  sync step). The page shows as editable what that session's role may change,
+  also after it reconnects as someone else, and the generation is what it
   presents when it reconnects. An update that would change what the room
   judges pages by (its generation, layouts or required features), or record a
   schema version newer than the release's, is refused (4400): it would shut
@@ -179,7 +182,14 @@ For every update a socket sends, the room (`RecordRoom.checkEdit`):
 1. applies it to its document in memory, and lists the fields it wrote to, from
    the items it inserted and deleted;
 2. checks that the sender's role may change each of them (`mayEdit`);
-3. reads each changed field headlessly (`readYState`), which fails if the
+3. checks that the items it adds are under the sender's own Yjs client ids. An
+   id belongs to the user who first connects or writes with it: Yjs drops an
+   item whose number it already has, so a user who wrote under another's id
+   could make the room drop that one's next edits. The room keeps a short row
+   for each id, one more whenever someone who may edit opens the record;
+4. checks that the document stays below 4 MiB, so that no one can make a record
+   too large to open (past it, an update may only delete);
+5. reads each changed field headlessly (`readYState`), which fails if the
    editors would open it read only (a node type they do not know, a stored form
    they cannot read, a newer schema version), and checks the text against the
    field's rules (`refusalOfContent`).
@@ -193,7 +203,12 @@ page sends.
   change read only, and cuts what is typed past a limit. That is for the user's
   sake: the room does not rely on it. A refusal still reaches an honest page
   when two users' edits each keep a rule and break it together, such as
-  two offline pages that each add 60 characters to a name.
+  two offline pages that each add 60 characters to a name, or an undo that
+  brings text back where another user has used its room.
+- **It checks against this release.** An update can leave something today's
+  editors ignore, such as the record of a node type they do not have, that a
+  later release would trip over. An app whose users write their own clients
+  should list what it allows instead.
 - **A refused page starts over.** Yjs cannot take an edit back out of a
   document, so the page opens the record again in a new one, and shows the
   reason and the text it had, to copy from. The unit is the update: after

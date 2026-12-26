@@ -61,10 +61,11 @@ import {
   type Session,
   SESSION_NAME_LENGTH,
 } from '../shared/fields';
-import {mayCreate, mayEdit, ROLES} from '../shared/policy';
+import {mayCreate, mayEdit, type Role, ROLES} from '../shared/policy';
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
+  MESSAGE_SESSION,
   type RecoveryEntry,
   type RecoveryUpload,
 } from '../shared/protocol';
@@ -630,7 +631,9 @@ function connectRecord(
   /** Whose edits the page holds: who it connects as. */
   let author = currentSession === null ? '' : currentSession.name;
   /** What they may change: the fields shown editable. */
-  const role = currentSession === null ? 'viewer' : currentSession.role;
+  let role: Role = currentSession === null ? 'viewer' : currentSession.role;
+  /** Every role the page had: what it typed can be from an earlier one. */
+  const roles = new Set([role]);
   const editors: LexicalEditorWithDispose[] = [];
   const collabs: YCollabBinding[] = [];
   const handshake = (): YHandshake => {
@@ -695,6 +698,24 @@ function connectRecord(
   provider.messageHandlers[MESSAGE_GENERATION] = (_encoder, decoder) => {
     offered = parseYGeneration(decoding.readVarString(decoder));
   };
+  // Who the room takes this connection for: whoever signed in since the
+  // last one, maybe in another tab.
+  provider.messageHandlers[MESSAGE_SESSION] = (_encoder, decoder) => {
+    const session = JSON.parse(decoding.readVarString(decoder)) as Session;
+    if (currentSession === null || session.id !== currentSession.id) {
+      showAccount(session);
+      awareness.setLocalStateField('color', colorOf(session.id));
+      awareness.setLocalStateField('name', session.name);
+    }
+    author = session.name;
+    if (role !== session.role) {
+      role = session.role;
+      roles.add(role);
+      for (const updateEditable of roleListeners) {
+        updateEditable();
+      }
+    }
+  };
 
   // Presence: the user's name (the room sets it too), a color and each
   // field's selection.
@@ -705,14 +726,16 @@ function connectRecord(
     name: currentSession === null ? '' : currentSession.name,
   });
   const overlays: (() => void)[] = [];
+  const roleListeners: (() => void)[] = [];
   FIELDS.forEach(field => {
-    const {editor, element, overlay} = createFieldEditor(
+    const {editor, element, overlay, updateEditable} = createFieldEditor(
       field,
       doc,
       fields,
       () => closed,
-      mayEdit(role, field.root),
+      () => mayEdit(role, field.root),
     );
+    roleListeners.push(updateEditable);
     const collab = getExtensionDependencyFromEditor(editor, YCollabExtension)
       .output.collab;
     editors.push(editor);
@@ -785,6 +808,44 @@ function connectRecord(
     connection.textContent = message;
     connection.dataset.status = 'closed';
   };
+  const reconnectButton = h('button', {
+    textContent: 'Reconnect',
+    type: 'button',
+  });
+  const askToSignIn = (message: string) => {
+    connection.replaceChildren(message, reconnectButton);
+    connection.dataset.status = 'closed';
+  };
+  // Connects again after the room closed the connection, as whoever signed
+  // in since: the page shows them once the room lets it in
+  // (MESSAGE_SESSION).
+  const reconnect = () => {
+    fetch('/api/session')
+      .then(response => (response.ok ? response.json() : null))
+      .then((session: Session | null) => {
+        if (disposed) {
+          // The user left the record meanwhile.
+          return;
+        }
+        if (session === null) {
+          askToSignIn('Still signed out: sign in again in another tab, then ');
+        } else if (session.name !== author && hasUnsentEdits()) {
+          // The room takes edits from the user who made them only.
+          askToSignIn(
+            `This page holds edits of ${author} that are not saved yet: sign in as ${author} in another tab, then `,
+          );
+        } else {
+          provider.connect();
+        }
+      })
+      .catch(error => {
+        console.error('Not reconnected:', error);
+        if (!disposed) {
+          askToSignIn('Not connected: ');
+        }
+      });
+  };
+  reconnectButton.addEventListener('click', reconnect);
   // The room ended the session (a close code @y/websocket does not
   // reconnect after): what is typed from now on would not be stored, so the
   // editors stay read only, whatever the binding does.
@@ -792,43 +853,10 @@ function connectRecord(
     if (code === CLOSE_CODES.signedOut) {
       // Edits typed meanwhile stay in the document, and are sent once the
       // page reconnects.
-      const reconnect = h('button', {textContent: 'Reconnect', type: 'button'});
-      reconnect.addEventListener('click', () => {
-        // Whoever signed in meanwhile: the page shows them and their color.
-        fetch('/api/session')
-          .then(response => (response.ok ? response.json() : null))
-          .then((session: Session | null) => {
-            if (disposed) {
-              // The user left the record meanwhile.
-              return;
-            }
-            if (session === null) {
-              connection.replaceChildren(
-                'Still signed out: sign in again in another tab, then ',
-                reconnect,
-              );
-              return;
-            }
-            showAccount(session);
-            if (session.role !== role && !hasUnsentEdits()) {
-              // Other fields may be editable now.
-              reopen();
-              return;
-            }
-            author = session.name;
-            awareness.setLocalStateField('color', colorOf(session.id));
-            awareness.setLocalStateField('name', session.name);
-            provider.connect();
-          })
-          .catch(error => console.error('Not reconnected:', error));
-      });
-      connection.replaceChildren(
-        'Signed out: sign in again in another tab, then ',
-        reconnect,
-      );
-      connection.dataset.status = 'closed';
+      askToSignIn('Signed out: sign in again in another tab, then ');
     } else if (code === CLOSE_CODES.clientInUse) {
-      // Another session holds this page's presence client id: the page
+      // Another session holds this page's presence client id, or another
+      // user wrote under it (this page's before, signed in anew): the page
       // takes a new one and connects again, the same document (and its
       // unsent edits) included. The document writes under it too, as Yjs
       // does when another client uses its id.
@@ -836,7 +864,7 @@ function connectRecord(
       const [high, low] = crypto.getRandomValues(new Uint32Array(2));
       doc.clientID = (high & 0x1fffff) * 2 ** 32 + low;
       moveClient(doc.clientID);
-      provider.connect();
+      reconnect();
     } else if (code === CLOSE_CODES.stale) {
       showClosed('The record changed on the server: reopening it…');
       // What the room never confirmed goes into the handoff, which goes on
@@ -867,7 +895,10 @@ function connectRecord(
       const kept = FIELDS.map((field, i) => ({
         root: field.root,
         text: collabs[i].freeze().text,
-      })).filter(({root, text}) => mayEdit(role, root) && text.trim() !== '');
+      })).filter(
+        ({root, text}) =>
+          text.trim() !== '' && [...roles].some(one => mayEdit(one, root)),
+      );
       showNotice(
         `An edit was not accepted: ${reason}. The record is shown again as the server has it, without your edits since. ${
           kept.length === 0 ? '' : 'What you had:'
@@ -1165,11 +1196,13 @@ function createFieldEditor(
   doc: ReturnType<typeof createYDoc>,
   container: HTMLElement,
   isClosed: () => boolean,
-  allowed: boolean,
+  isAllowed: () => boolean,
 ): {
   editor: LexicalEditorWithDispose;
   element: HTMLElement;
   overlay: HTMLElement;
+  /** To call when isAllowed's answer changed. */
+  updateEditable: () => void;
 } {
   const status = h('span', {className: 'field-status'});
   const element = h('div', {
@@ -1185,11 +1218,12 @@ function createFieldEditor(
       h('div', {className: 'editor-frame'}, element, overlay),
     ),
   );
-  const showStatus = (value: YStatus) => {
+  let binding: YStatus | null = null;
+  const showStatus = () => {
     status.textContent =
-      value.kind === 'readonly'
-        ? `read only (${value.cause.code})`
-        : allowed
+      binding !== null && binding.kind === 'readonly'
+        ? `read only (${binding.cause.code})`
+        : isAllowed()
           ? ''
           : 'read only for you';
   };
@@ -1199,7 +1233,10 @@ function createFieldEditor(
         ...field.extensions,
         yCollab({
           doc,
-          onStatus: showStatus,
+          onStatus: value => {
+            binding = value;
+            showStatus();
+          },
           root: field.root,
           schemaVersion: SCHEMA_VERSION,
           // The editor stays read only until markSynced(), after the
@@ -1207,9 +1244,6 @@ function createFieldEditor(
           synced: false,
         }),
       ],
-      // What the user may not change stays read only (the binding restores
-      // this once it has read the document). The room checks each edit.
-      editable: allowed,
       name: `@lexical/dev-cloudflare-collab-y/${field.root}`,
       onWarn: warning => console.warn(`[${field.root}]`, warning),
       register: fieldEditor =>
@@ -1224,12 +1258,23 @@ function createFieldEditor(
   // The binding keeps the editor non-editable until it has read the
   // document, and while it is read only.
   const showEditable = (editable: boolean) => {
+    if (editable && !isAllowed()) {
+      // Calls this again. The room checks each edit, whatever the page does.
+      editor.setEditable(false);
+      return;
+    }
     element.contentEditable = String(editable && !isClosed());
   };
   showEditable(editor.isEditable());
   editor.registerEditableListener(showEditable);
   editor.setRootElement(element);
-  return {editor, element, overlay};
+  const updateEditable = () => {
+    showStatus();
+    if (binding !== null && binding.kind === 'active' && !isClosed()) {
+      editor.setEditable(isAllowed());
+    }
+  };
+  return {editor, element, overlay, updateEditable};
 }
 
 /** Keeps a plain-text editor to one line: Enter does nothing (also where

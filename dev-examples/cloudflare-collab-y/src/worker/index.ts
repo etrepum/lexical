@@ -234,12 +234,12 @@ async function handleRecovery(
       : Response.json(fields);
   }
   if (request.method === 'POST') {
-    if (!mayEditAny(session.role)) {
-      return new Response('A viewer has no edits', {status: 403});
-    }
     // A page tries again until it is let in: not as whoever signed in since.
     if (new URL(request.url).searchParams.get('author') !== session.name) {
       return new Response('Signed in as someone else', {status: 401});
+    }
+    if (!mayEditAny(session.role)) {
+      return new Response('A viewer has no edits', {status: 403});
     }
     const length = request.headers.get('Content-Length');
     if (length !== null && !(Number(length) <= MAX_RECOVERY_BYTES)) {

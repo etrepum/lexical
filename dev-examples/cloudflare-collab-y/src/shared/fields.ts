@@ -60,11 +60,10 @@ export const FIELDS: readonly FieldDefinition[] = [
   },
 ];
 
-// A field added here is seeded by the room only in records created after
-// it: in an older record, every page that opens it seeds the new root
-// itself, and two pages that do so at once each write their own initial
-// paragraph. An app that adds fields seeds the missing roots on the server
-// (`seedYState`, as RecordRoom.create does) before pages open them.
+// A field added here is seeded by the room in older records too, when it
+// loads them (RecordRoom.seedMissing): a page that opened one first would
+// seed the new root itself, which its user may not be allowed to, and two
+// pages at once would each write their own initial paragraph.
 
 /** The field the list shows as each record's summary. */
 export const SUMMARY_FIELD = 'description';

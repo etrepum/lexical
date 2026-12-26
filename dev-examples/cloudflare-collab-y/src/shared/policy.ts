@@ -47,6 +47,13 @@ export function mayCreate(role: Role): boolean {
   return role === 'editor';
 }
 
+/**
+ * The largest document a record may have, encoded, in bytes: well below what
+ * a room can hold in memory and send in one message, past which nobody could
+ * open the record, not even to delete from it.
+ */
+export const MAX_RECORD_BYTES = 4 * 1024 * 1024;
+
 /** One field an update changed. */
 export interface FieldEdit {
   readonly field: FieldDefinition;
