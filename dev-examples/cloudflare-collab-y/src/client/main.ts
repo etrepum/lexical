@@ -618,8 +618,11 @@ interface CarriedEdits {
   readonly generation: YGeneration | null;
   readonly refused: Refused | null;
   readonly reason: string;
-  /** Whether the user was told of it: the same edit, refused again. */
-  readonly told: boolean;
+  /**
+   * The fields the last notice already shows as the user had them: they did
+   * not change since, only what was put back is refused, for the same reason.
+   */
+  readonly told: ReadonlySet<string>;
   /** The text of each field the user may have changed, as they had it. */
   readonly texts: readonly {readonly root: string; readonly text: string}[];
   /** Where the user was typing (see $getCaretFromEnd). */
@@ -860,8 +863,15 @@ function connectRecord(
   };
   const textOf = (editor: LexicalEditor) =>
     editor.read('latest', () => $getRoot().getTextContent());
-  /** The last refusal, and each field's text once the rest was put back. */
-  let refusal: {reason: string; texts: Map<string, string>} | null = null;
+  /**
+   * The last refusal: each field's text once the rest was put back, and the
+   * fields its notice showed.
+   */
+  let refusal: {
+    reason: string;
+    shown: Set<string>;
+    texts: Map<string, string>;
+  } | null = null;
   // Makes the page's edits again, all but the refused one, in this document
   // (see refused.ts). They go to the room like any other edit: one of them
   // that is refused too comes back here without it.
@@ -901,7 +911,15 @@ function connectRecord(
         lost.add(root);
       }
     });
-    refusal = {reason: carried.reason, texts};
+    const shown = carried.texts.filter(
+      ({root, text}) =>
+        lost.has(root) && !carried.told.has(root) && text !== texts.get(root),
+    );
+    refusal = {
+      reason: carried.reason,
+      shown: new Set([...carried.told, ...shown.map(({root}) => root)]),
+      texts,
+    };
     const {caret} = carried;
     const caretEditor =
       caret === null
@@ -917,12 +935,9 @@ function connectRecord(
       caretEditor.update(() => $selectFromEnd(caret.fromEnd), {discrete: true});
       caretEditor.focus();
     }
-    if (carried.told && merged !== null) {
+    if (carried.told.size > 0 && shown.length === 0 && merged !== null) {
       return;
     }
-    const shown = carried.texts.filter(
-      ({root, text}) => lost.has(root) && text !== texts.get(root),
-    );
     showNotice(
       `An edit was not accepted: ${carried.reason}. ${
         merged === null
@@ -1055,7 +1070,6 @@ function connectRecord(
       }
       // The next connection shows who else is here.
       awareness.off('change', onAwareness);
-      const root = refused === null ? null : refused.root;
       const last = refusal;
       reopen({
         author,
@@ -1070,14 +1084,17 @@ function connectRecord(
             one.text.trim() !== '' &&
             [...roles].some(each => mayEdit(each, one.root)),
         ),
-        told:
-          last !== null &&
-          last.reason === reason &&
-          texts.every(
-            one =>
-              (root !== null && root !== one.root) ||
-              last.texts.get(one.root) === one.text,
-          ),
+        told: new Set(
+          last !== null && last.reason === reason
+            ? texts
+                .filter(
+                  one =>
+                    last.shown.has(one.root) &&
+                    last.texts.get(one.root) === one.text,
+                )
+                .map(one => one.root)
+            : [],
+        ),
       });
     } else if (code === CLOSE_CODES.refuseLayout) {
       showClosed('This page is out of date for this record: reload the page.');
