@@ -34,6 +34,7 @@ import {
 } from '@lexical/y';
 import {Awareness} from '@y/protocols/awareness';
 import {WebsocketProvider} from '@y/websocket';
+import {decodeIdSet, encodeStateAsUpdate} from '@y/y';
 import {
   $createTextNode,
   $getRoot,
@@ -65,10 +66,18 @@ import {mayCreate, mayEdit, type Role, ROLES} from '../shared/policy';
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
+  MESSAGE_REFUSED,
   MESSAGE_SESSION,
   type RecoveryEntry,
   type RecoveryUpload,
 } from '../shared/protocol';
+import {
+  $changeTo,
+  $getCaretFromEnd,
+  $selectFromEnd,
+  mergeWithoutRefused,
+  type Refused,
+} from './refused';
 
 /**
  * The generation of material made against none (UNKNOWN_GENERATION on
@@ -490,10 +499,12 @@ function openRecord(id: string): () => void {
   };
   loadRecovered();
   const view = {connection, fields, people};
-  let disconnect = connectRecord(id, view, reopen);
-  function reopen() {
-    disconnect();
-    disconnect = connectRecord(id, view, reopen);
+  let disconnect = connectRecord(id, view, reopen, null);
+  function reopen(carried: CarriedEdits | null) {
+    if (carried === null) {
+      disconnect();
+    }
+    disconnect = connectRecord(id, view, reopen, carried);
     loadRecovered();
   }
   return () => {
@@ -597,19 +608,47 @@ function labelOf(root: string): string {
   return field === undefined ? root : field.label;
 }
 
+/** What a page holds once the room refused one of its edits. */
+interface CarriedEdits {
+  /** Whose edits they are. */
+  readonly author: string;
+  /** The page's whole document, a Yjs update, made against `generation`. */
+  readonly state: Uint8Array;
+  readonly generation: YGeneration | null;
+  readonly refused: Refused | null;
+  readonly reason: string;
+  /** Whether the user was told of it: the same edit, refused again. */
+  readonly told: boolean;
+  /** The text of each field the user may have changed, as they had it. */
+  readonly texts: readonly {readonly root: string; readonly text: string}[];
+  /** Where the user was typing (see $getCaretFromEnd). */
+  readonly caret: {readonly root: string; readonly fromEnd: number} | null;
+  /** Closes the connection they come from, whose fields stay until then. */
+  readonly dispose: () => void;
+}
+
 /**
  * One connection to the record's room: a new Yjs document, the fields'
  * editors bound to it, presence, and the handshake. `reopen` is called once
  * the room says the document is stale (it was migrated) and this page's
- * own edits, if any, are stored as a recovery record.
+ * own edits, if any, are stored as a recovery record, and once the room
+ * refused an edit. The next connection then gets the page's other edits as
+ * `carriedEdits`: it shows the fields as they were, read only, until it has synced
+ * and put those edits back (putBack).
  */
 function connectRecord(
   id: string,
   view: {connection: HTMLElement; fields: HTMLElement; people: HTMLElement},
-  reopen: () => void,
+  reopen: (carried: CarriedEdits | null) => void,
+  carriedEdits: CarriedEdits | null,
 ): () => void {
-  const {connection, fields, people} = view;
-  fields.replaceChildren();
+  const {connection, people} = view;
+  const fields = h('div');
+  if (carriedEdits === null) {
+    view.fields.replaceChildren(fields);
+  }
+  /** The edits not put back yet. */
+  let pending = carriedEdits;
   // One document for the whole record: each field is a root in it.
   const doc = createYDoc();
   const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -717,6 +756,20 @@ function connectRecord(
     }
   };
 
+  // Which edit the room refused, before it closes the connection for it.
+  let refused: Refused | null = null;
+  provider.messageHandlers[MESSAGE_REFUSED] = (_encoder, decoder) => {
+    const root = decoding.readVarString(decoder);
+    refused = {
+      root: root === '' ? null : root,
+      // In the order they are written (these are evaluated in it).
+      // eslint-disable-next-line sort-keys-fix/sort-keys-fix
+      inserts: decodeIdSet(decoding.readVarUint8Array(decoder)),
+      // eslint-disable-next-line sort-keys-fix/sort-keys-fix
+      deletes: decodeIdSet(decoding.readVarUint8Array(decoder)),
+    };
+  };
+
   // Presence: the user's name (the room sets it too), a color and each
   // field's selection.
   const cursors: Record<string, YCursor | null> = {};
@@ -789,10 +842,94 @@ function connectRecord(
       if (generation === null) {
         generation = offered;
       }
+      // What the room has, before this page writes anything.
+      const current = pending === null ? null : encodeStateAsUpdate(doc);
       for (const collab of collabs) {
         collab.markSynced();
       }
+      if (pending !== null && current !== null) {
+        const carried = pending;
+        pending = null;
+        view.fields.replaceChildren(fields);
+        carried.dispose();
+        hasUnsentEdits = isUnsent;
+        putBack(carried, current);
+      }
     }
+  };
+  const textOf = (editor: LexicalEditor) =>
+    editor.read('latest', () => $getRoot().getTextContent());
+  /** The last refusal, and each field's text once the rest was put back. */
+  let refusal: {reason: string; texts: Map<string, string>} | null = null;
+  // Makes the page's edits again, all but the refused one, in this document
+  // (see refused.ts). They go to the room like any other edit: one of them
+  // that is refused too comes back here without it.
+  const putBack = (carried: CarriedEdits, current: Uint8Array) => {
+    let merged: ReturnType<typeof mergeWithoutRefused> | null = null;
+    // Not under another user's name, nor into a document that a migration
+    // rewrote meanwhile: the user copies them from the notice then.
+    const {refused: taken} = carried;
+    if (
+      taken !== null &&
+      carried.author === author &&
+      carried.generation === generation
+    ) {
+      try {
+        merged = mergeWithoutRefused(current, carried.state, taken, FIELDS);
+      } catch (error) {
+        console.error('Edits not put back:', error);
+      }
+    }
+    const lost = new Set<string>();
+    const texts = new Map<string, string>();
+    FIELDS.forEach(({root}, i) => {
+      const target = merged === null ? undefined : merged.get(root);
+      const isWritable =
+        collabs[i].status.kind === 'active' && mayEdit(role, root);
+      if (target !== undefined && isWritable) {
+        editors[i].update(() => $changeTo(target), {discrete: true});
+      }
+      texts.set(root, textOf(editors[i]));
+      if (
+        target === undefined ||
+        !isWritable ||
+        taken === null ||
+        taken.root === null ||
+        taken.root === root
+      ) {
+        lost.add(root);
+      }
+    });
+    refusal = {reason: carried.reason, texts};
+    const {caret} = carried;
+    const caretEditor =
+      caret === null
+        ? undefined
+        : editors[FIELDS.findIndex(({root}) => root === caret.root)];
+    if (
+      caret !== null &&
+      caretEditor !== undefined &&
+      caretEditor.isEditable() &&
+      // Not if the user went elsewhere meanwhile.
+      document.activeElement === document.body
+    ) {
+      caretEditor.update(() => $selectFromEnd(caret.fromEnd), {discrete: true});
+      caretEditor.focus();
+    }
+    if (carried.told && merged !== null) {
+      return;
+    }
+    const shown = carried.texts.filter(
+      ({root, text}) => lost.has(root) && text !== texts.get(root),
+    );
+    showNotice(
+      `An edit was not accepted: ${carried.reason}. ${
+        merged === null
+          ? 'The record is shown as the server has it, without your edits since.'
+          : 'It was taken out again; your other edits are kept.'
+      }${shown.length === 0 ? '' : ' What you had:'}`,
+      shown,
+    );
   };
   const onStatus = ({status}: {status: string}) => {
     if (!closed) {
@@ -865,6 +1002,12 @@ function connectRecord(
       doc.clientID = (high & 0x1fffff) * 2 ** 32 + low;
       moveClient(doc.clientID);
       reconnect();
+    } else if (code === CLOSE_CODES.stale && pending !== null) {
+      // Migrated before this page synced: its document is empty.
+      const carried = pending;
+      pending = null;
+      dispose();
+      reopen(carried);
     } else if (code === CLOSE_CODES.stale) {
       showClosed('The record changed on the server: reopening it…');
       // What the room never confirmed goes into the handoff, which goes on
@@ -873,7 +1016,7 @@ function connectRecord(
       handOff().then(
         () => {
           if (!disposed) {
-            reopen();
+            reopen(null);
           }
         },
         error => {
@@ -891,22 +1034,50 @@ function connectRecord(
     } else if (code === CLOSE_CODES.refusedEdit) {
       // The page's document holds the refused edit, and later ones on top
       // of it, and Yjs cannot take one back out: the page opens the record
-      // again in a new document, and shows the text it had apart.
-      const kept = FIELDS.map((field, i) => ({
-        root: field.root,
-        text: collabs[i].freeze().text,
-      })).filter(
-        ({root, text}) =>
-          text.trim() !== '' && [...roles].some(one => mayEdit(one, root)),
-      );
-      showNotice(
-        `An edit was not accepted: ${reason}. The record is shown again as the server has it, without your edits since. ${
-          kept.length === 0 ? '' : 'What you had:'
-        }`,
-        kept,
-      );
-      hasUnsentEdits = () => false;
-      reopen();
+      // again in a new document, and puts its other edits back there.
+      const active = editors.findIndex(editor => {
+        const element = editor.getRootElement();
+        return element !== null && element.contains(document.activeElement);
+      });
+      const fromEnd =
+        active === -1
+          ? null
+          : editors[active].read('latest', () => $getCaretFromEnd());
+      // Freezing one field can still write to the shared document.
+      const texts = collabs.map((collab, i) => ({
+        root: FIELDS[i].root,
+        text: collab.freeze().text,
+      }));
+      closed = true;
+      for (const editor of editors) {
+        editor.setEditable(false);
+      }
+      // The next connection shows who else is here.
+      awareness.off('change', onAwareness);
+      const root = refused === null ? null : refused.root;
+      const last = refusal;
+      reopen({
+        author,
+        caret: fromEnd === null ? null : {fromEnd, root: FIELDS[active].root},
+        dispose,
+        generation,
+        reason,
+        refused,
+        state: encodeStateAsUpdate(doc),
+        texts: texts.filter(
+          one =>
+            one.text.trim() !== '' &&
+            [...roles].some(each => mayEdit(each, one.root)),
+        ),
+        told:
+          last !== null &&
+          last.reason === reason &&
+          texts.every(
+            one =>
+              (root !== null && root !== one.root) ||
+              last.texts.get(one.root) === one.text,
+          ),
+      });
     } else if (code === CLOSE_CODES.refuseLayout) {
       showClosed('This page is out of date for this record: reload the page.');
     } else {
@@ -1032,10 +1203,14 @@ function connectRecord(
   // @y/websocket's own count of the updates the room has not sent back.
   // Also once the room closed the connection for good: what it never
   // confirmed is then only in the fields.
-  hasUnsentEdits = () => provider.syncStatus.localUpdatesSynced === false;
+  const isUnsent = () => provider.syncStatus.localUpdatesSynced === false;
+  hasUnsentEdits = () => pending !== null || isUnsent();
 
-  return () => {
+  function dispose() {
     disposed = true;
+    if (pending !== null) {
+      pending.dispose();
+    }
     hasUnsentEdits = () => false;
     provider.off('sync', onSync);
     provider.off('status', onStatus);
@@ -1048,7 +1223,8 @@ function connectRecord(
     provider.destroy();
     awareness.destroy();
     doc.destroy();
-  };
+  }
+  return dispose;
 }
 
 /** Draws the other users' selections in `root`'s field. */

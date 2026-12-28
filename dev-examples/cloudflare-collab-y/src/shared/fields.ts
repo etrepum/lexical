@@ -12,7 +12,7 @@
 
 import {PlainTextExtension} from '@lexical/plain-text';
 import {RichTextExtension} from '@lexical/rich-text';
-import {type AnyLexicalExtensionArgument} from 'lexical';
+import {type AnyLexicalExtensionArgument, type LexicalWarning} from 'lexical';
 
 import {type Role} from './policy';
 
@@ -64,6 +64,17 @@ export const FIELDS: readonly FieldDefinition[] = [
 // loads them (RecordRoom.seedMissing): a page that opened one first would
 // seed the new root itself, which its user may not be allowed to, and two
 // pages at once would each write their own initial paragraph.
+
+/** How @lexical/y/headless reads `field` in a record's document. */
+export function headlessConfig(field: FieldDefinition) {
+  return {
+    extensions: field.extensions,
+    onWarn: (warning: LexicalWarning) =>
+      console.warn(`[${field.root}] ${warning.message} (${warning.code})`),
+    root: field.root,
+    schemaVersion: SCHEMA_VERSION,
+  };
+}
 
 /** The field the list shows as each record's summary. */
 export const SUMMARY_FIELD = 'description';

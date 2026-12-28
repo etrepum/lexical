@@ -77,26 +77,29 @@ import {
 import * as syncProtocol from '@y/protocols/sync';
 import {
   applyUpdate,
+  encodeIdSet,
   encodeStateAsUpdate,
   findRootTypeKey,
+  type IdSet,
   Item,
   iterateStructsByIdSet,
+  mergeIdSets,
   mergeUpdates,
   Node as YNode,
   type Transaction,
 } from '@y/y';
 import {DurableObject} from 'cloudflare:workers';
-import {$createParagraphNode, $getRoot, type LexicalWarning} from 'lexical';
+import {$createParagraphNode, $getRoot} from 'lexical';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 
 import {
   type FieldDefinition,
   FIELDS,
+  headlessConfig,
   INDEX_TEXT_LENGTH,
   NAME_FIELD,
   ROOTS,
-  SCHEMA_VERSION,
   type Session,
   SUMMARY_FIELD,
 } from '../shared/fields';
@@ -110,6 +113,7 @@ import {
 import {
   CLOSE_CODES,
   MESSAGE_GENERATION,
+  MESSAGE_REFUSED,
   MESSAGE_SESSION,
   type RecoveryEntry,
   type RecoveryUpload,
@@ -184,9 +188,18 @@ class PassingFailure extends Error {}
 
 /**
  * An edit the record does not accept from its sender (see policy.ts): the
- * socket is closed with 4422 and the message, which the page shows.
+ * socket is sent what was refused (MESSAGE_REFUSED), then closed with 4422 and
+ * the message, which the page shows.
  */
-class RefusedEdit extends Error {}
+class RefusedEdit extends Error {
+  constructor(
+    message: string,
+    /** The field that broke a rule, or null: the update as a whole did. */
+    readonly root: string | null = null,
+  ) {
+    super(message);
+  }
+}
 
 /** y-protocols' outdatedTimeout: a state not renewed for this long is gone. */
 const OUTDATED_MS = 30_000;
@@ -259,16 +272,6 @@ interface AwarenessEntry {
   readonly state: string;
 }
 
-function headlessConfig(field: FieldDefinition) {
-  return {
-    extensions: field.extensions,
-    onWarn: (warning: LexicalWarning) =>
-      console.warn(`[${field.root}] ${warning.message} (${warning.code})`),
-    root: field.root,
-    schemaVersion: SCHEMA_VERSION,
-  };
-}
-
 /** A document whose only content is an empty `field`. */
 function seedField(field: FieldDefinition): Uint8Array {
   return seedYState(headlessConfig(field), () => {
@@ -281,6 +284,19 @@ function fieldText(state: Uint8Array, field: FieldDefinition): string {
   return readYState(state, headlessConfig(field), () =>
     $getRoot().getTextContent(),
   );
+}
+
+function refusedMessage(
+  root: string | null,
+  inserted: IdSet,
+  deleted: IdSet,
+): Uint8Array {
+  const encoder = encoding.createEncoder();
+  encoding.writeVarUint(encoder, MESSAGE_REFUSED);
+  encoding.writeVarString(encoder, root ?? '');
+  encoding.writeVarUint8Array(encoder, encodeIdSet(inserted));
+  encoding.writeVarUint8Array(encoder, encodeIdSet(deleted));
+  return encoding.toUint8Array(encoder);
 }
 
 function syncMessage(write: (encoder: encoding.Encoder) => void): Uint8Array {
@@ -719,7 +735,7 @@ export class RecordRoom extends DurableObject<Env> {
       // The room's own failure if it throws (1011), not the page's.
       gate = gateOf(this.describe(doc));
       try {
-        const {roots, clients} = applyAndList(doc, update);
+        const {roots, clients, inserted, deleted} = applyAndList(doc, update);
         // Everything an update builds on is in the room by now (see
         // Attachment's `received`). Kept, a part Yjs holds back would be
         // integrated by someone else's update, or by loading the document,
@@ -730,8 +746,17 @@ export class RecordRoom extends DurableObject<Env> {
         if (gateOf(this.describe(doc)) !== gate) {
           throw new Error('Update changes who can open the record');
         }
-        this.checkEdit(doc, roots, clients.size > 0, session);
-        this.checkWriters(clients, session);
+        try {
+          this.checkEdit(doc, roots, clients.size > 0, session);
+          this.checkWriters(clients, session);
+        } catch (error) {
+          if (error instanceof RefusedEdit) {
+            // What the update changed here, not all it holds: a page's
+            // first one lists every deletion the page knows of.
+            send(ws, refusedMessage(error.root, inserted, deleted));
+          }
+          throw error;
+        }
         writers = clients;
       } catch (error) {
         refused = !(error instanceof PassingFailure);
@@ -815,7 +840,7 @@ export class RecordRoom extends DurableObject<Env> {
         throw new Error(`Update writes to an unknown root (${root})`);
       }
       if (!mayEdit(session.role, root)) {
-        throw new RefusedEdit(`You may not change ${field.label}`);
+        throw new RefusedEdit(`You may not change ${field.label}`, root);
       }
     }
     const state = encodeStateAsUpdate(doc);
@@ -834,7 +859,7 @@ export class RecordRoom extends DurableObject<Env> {
         session,
       });
       if (refusal !== null) {
-        throw new RefusedEdit(refusal);
+        throw new RefusedEdit(refusal, field.root);
       }
     }
   }
@@ -1556,7 +1581,11 @@ export class RecordRoom extends DurableObject<Env> {
         }
       } else if (type === MESSAGE_AWARENESS) {
         this.receiveAwareness(ws, decoding.readVarUint8Array(decoder));
-      } else if (type === MESSAGE_GENERATION || type === MESSAGE_SESSION) {
+      } else if (
+        type === MESSAGE_GENERATION ||
+        type === MESSAGE_SESSION ||
+        type === MESSAGE_REFUSED
+      ) {
         // The room's own message types: not ones a page sends.
         throw new Error('Unexpected message');
       } else if (type === MESSAGE_QUERY_AWARENESS) {
@@ -1925,10 +1954,19 @@ function presentRoots(doc: YDoc): string[] {
 function applyAndList(
   doc: YDoc,
   update: Uint8Array,
-): {clients: Set<number>; roots: Set<string | null>} {
+): {
+  clients: Set<number>;
+  deleted: IdSet;
+  inserted: IdSet;
+  roots: Set<string | null>;
+} {
+  const inserted: IdSet[] = [];
+  const deleted: IdSet[] = [];
   const clients = new Set<number>();
   const roots = new Set<string | null>();
   const list = (transaction: Transaction) => {
+    inserted.push(transaction.insertSet);
+    deleted.push(transaction.deleteSet);
     transaction.insertSet.clients.forEach((_ranges, client) => {
       clients.add(client);
     });
@@ -1946,7 +1984,12 @@ function applyAndList(
   } finally {
     doc.off('afterTransaction', list);
   }
-  return {clients, roots};
+  return {
+    clients,
+    deleted: mergeIdSets(deleted),
+    inserted: mergeIdSets(inserted),
+    roots,
+  };
 }
 
 function rootOf(item: Item): string | null {

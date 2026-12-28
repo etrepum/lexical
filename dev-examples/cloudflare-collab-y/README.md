@@ -209,11 +209,23 @@ page sends.
   editors ignore, such as the record of a node type they do not have, that a
   later release would trip over. An app whose users write their own clients
   should list what it allows instead.
-- **A refused page starts over.** Yjs cannot take an edit back out of a
-  document, so the page opens the record again in a new one, and shows the
-  reason and the text it had, to copy from. The unit is the update: after
-  working offline, a page sends all its edits as one, and one refusal refuses
-  them all.
+- **A refused edit is taken out of the sender's page alone.** Yjs cannot take an
+  edit back out of a document, and an edit that undoes it would reach everyone.
+  So the room tells the sender which edit it refused (message type 102: the Yjs
+  ids it inserted and deleted, and the field that broke a rule). The page loads
+  the record again in a new document, merges its old one with that in a scratch
+  document, undoes the refused edit there, and makes what then differs from the
+  record again, as new edits (`src/client/refused.ts`). Until it has synced, the
+  fields stay on screen, read only. Nobody else is sent the refused edit or its
+  undo. The page shows the reason, and the refused field's text as it was.
+  - Only the refused field's part of an update is undone. After working offline a
+    page sends all its edits as one update: what it wrote in other fields is
+    kept, what it wrote in that one is not.
+  - What is made again is checked again, and taken out in turn if it breaks a
+    rule too.
+  - The page starts a new undo history.
+  - A page that connects again as another user, or after a migration, cannot make
+    its edits again: it shows them as text to copy.
 - **A field can end up breaking a rule** that was added after it was written.
   A rule accepts an edit that does not make it worse, or nobody could repair
   the field.

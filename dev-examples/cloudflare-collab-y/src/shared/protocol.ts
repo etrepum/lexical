@@ -26,6 +26,16 @@ export const MESSAGE_GENERATION = 100;
 export const MESSAGE_SESSION = 101;
 
 /**
+ * A message the room sends before it closes a socket with 4422: which edit
+ * it refused, so that the page can keep its others (see
+ * src/client/refused.ts). The root of the field that broke a rule as a
+ * varstring (empty: the whole update is refused, not one field's part), then
+ * the Yjs ids of the items the update inserted, and of those it deleted,
+ * each as an encodeIdSet in a varUint8Array.
+ */
+export const MESSAGE_REFUSED = 102;
+
+/**
  * Close codes the room ends a session with. @y/websocket does not reconnect
  * after a code in 4400-4499 (it emits `closed` instead).
  */
@@ -48,7 +58,8 @@ export const CLOSE_CODES = {
 
   /**
    * The room refused an edit, for the reason it gives (see policy.ts): the
-   * page opens the record again without it.
+   * page opens the record again, and puts its other edits back
+   * (MESSAGE_REFUSED).
    */
   refusedEdit: 4422,
 
