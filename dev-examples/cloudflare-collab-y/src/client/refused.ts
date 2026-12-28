@@ -36,6 +36,7 @@ import {
   type SerializedLexicalNode,
   type SerializedTextNode,
 } from 'lexical';
+import {diff} from 'lib0/diff/patience';
 
 import {type FieldDefinition, headlessConfig} from '../shared/fields';
 
@@ -110,29 +111,29 @@ function $changeChildren(
   from: SerializedElementNode,
   to: SerializedElementNode,
 ): void {
-  const before = from.children.map(child => JSON.stringify(child));
-  const after = to.children.map(child => JSON.stringify(child));
-  const shorter = Math.min(before.length, after.length);
-  let start = 0;
-  while (start < shorter && before[start] === after[start]) {
-    start++;
-  }
-  let end = 0;
-  while (end < shorter - start && before.at(-1 - end) === after.at(-1 - end)) {
-    end++;
-  }
-  const removed = before.length - end - start;
-  const added = to.children.slice(start, after.length - end);
-  if (removed === added.length) {
-    // The same children, some of them changed.
-    element
-      .getChildren()
-      .slice(start, start + removed)
-      .forEach((node, i) => {
-        $changeNode(node, from.children[start + i], added[i]);
-      });
-  } else {
-    element.splice(start, removed, added.map($parseSerializedNode));
+  const hunks = diff(
+    from.children.map(child => JSON.stringify(child)),
+    to.children.map(child => JSON.stringify(child)),
+  );
+  const children = element.getChildren();
+  /** How many more children `to` has than `from`, before the hunk. */
+  let shift = 0;
+  for (const {index, insert, remove} of hunks) {
+    const added = to.children.slice(
+      index + shift,
+      index + shift + insert.length,
+    );
+    // The first ones are taken for the same children, changed.
+    const changed = Math.min(insert.length, remove.length);
+    for (let i = 0; i < changed; i++) {
+      $changeNode(children[index + i], from.children[index + i], added[i]);
+    }
+    element.splice(
+      index + shift + changed,
+      remove.length - changed,
+      added.slice(changed).map($parseSerializedNode),
+    );
+    shift += insert.length - remove.length;
   }
 }
 
@@ -141,6 +142,9 @@ function $changeNode(
   from: SerializedLexicalNode,
   to: SerializedLexicalNode,
 ): void {
+  if (JSON.stringify(from) === JSON.stringify(to)) {
+    return;
+  }
   if ($isTextNode(node) && sameBut('text', from, to)) {
     node.setTextContent((to as SerializedTextNode).text);
   } else if ($isElementNode(node) && sameBut('children', from, to)) {
