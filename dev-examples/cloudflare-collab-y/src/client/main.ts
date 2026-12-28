@@ -37,6 +37,7 @@ import {
   $getSelection,
   $isElementNode,
   $isRangeSelection,
+  $isTabNode,
   $isTextNode,
   COMMAND_PRIORITY_HIGH,
   defineExtension,
@@ -1530,7 +1531,12 @@ function $deleteBefore(point: PointType, count: number): void {
       // Not half of a surrogate pair.
       start--;
     }
-    node.spliceText(start, end - start, '', true);
+    if ($isTabNode(node)) {
+      // Always whole: spliceText throws on it.
+      node.remove();
+    } else {
+      node.spliceText(start, end - start, '', true);
+    }
     node = previous;
     end = Infinity;
   }
