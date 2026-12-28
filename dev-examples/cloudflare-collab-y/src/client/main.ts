@@ -16,11 +16,7 @@ import {
   buildEditorFromExtensions,
   getExtensionDependencyFromEditor,
 } from '@lexical/extension';
-import {
-  $trimTextContentFromAnchor,
-  createDOMRange,
-  createRectsFromDOMRange,
-} from '@lexical/selection';
+import {createDOMRange, createRectsFromDOMRange} from '@lexical/selection';
 import {
   createYDoc,
   parseYGeneration,
@@ -39,7 +35,9 @@ import {
   $createTextNode,
   $getRoot,
   $getSelection,
+  $isElementNode,
   $isRangeSelection,
+  $isTextNode,
   COMMAND_PRIORITY_HIGH,
   defineExtension,
   INSERT_LINE_BREAK_COMMAND,
@@ -47,8 +45,10 @@ import {
   KEY_ENTER_COMMAND,
   type LexicalEditor,
   type LexicalEditorWithDispose,
+  type LexicalNode,
   LineBreakNode,
   mergeRegister,
+  type PointType,
   RootNode,
 } from 'lexical';
 import * as decoding from 'lib0/decoding';
@@ -1504,9 +1504,36 @@ function registerMaxLength(
     // it longer is cut.
     const excess = size - Math.max(maxLength, before);
     if (excess > 0 && $isRangeSelection(selection) && selection.isCollapsed()) {
-      $trimTextContentFromAnchor(editor, selection.anchor, excess);
+      $deleteBefore(selection.anchor, excess);
     }
   });
+}
+
+/** Deletes the `count` UTF-16 code units of text before `point`. */
+function $deleteBefore(point: PointType, count: number): void {
+  let node: LexicalNode | null = point.getNode();
+  let end = point.offset;
+  if ($isElementNode(node)) {
+    node = node.getChildAtIndex(end - 1);
+    end = Infinity;
+  }
+  let rest = count;
+  while (rest > 0 && $isTextNode(node)) {
+    const previous: LexicalNode | null = node.getPreviousSibling();
+    const text = node.getTextContent();
+    end = Math.min(end, text.length);
+    let start = Math.max(0, end - rest);
+    rest -= end - start;
+    if (
+      /^[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(start - 1, start + 1))
+    ) {
+      // Not half of a surrogate pair.
+      start--;
+    }
+    node.spliceText(start, end - start, '', true);
+    node = previous;
+    end = Infinity;
+  }
 }
 
 window.addEventListener('hashchange', route);
