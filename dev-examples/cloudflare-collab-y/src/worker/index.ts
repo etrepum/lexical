@@ -18,7 +18,7 @@
 import type {Request as WorkersRequest} from '@cloudflare/workers-types';
 
 import {INDEX_TEXT_LENGTH, isRecordId, type Session} from '../shared/fields';
-import {isRole, mayCreate, mayEditAny} from '../shared/policy';
+import {isRole, mayCreate} from '../shared/policy';
 import {CLOSE_CODES} from '../shared/protocol';
 import {type Env} from './env';
 import {SESSION_HEADER} from './RecordRoom';
@@ -238,9 +238,6 @@ async function handleRecovery(
     if (new URL(request.url).searchParams.get('author') !== session.name) {
       return new Response('Signed in as someone else', {status: 401});
     }
-    if (!mayEditAny(session.role)) {
-      return new Response('A viewer has no edits', {status: 403});
-    }
     const length = request.headers.get('Content-Length');
     if (length !== null && !(Number(length) <= MAX_RECOVERY_BYTES)) {
       return new Response('Too large', {status: 413});
@@ -259,7 +256,9 @@ async function handleRecovery(
       ? new Response('No room for more recovery records', {status: 507})
       : result.error === 'collision'
         ? new Response('Another record has its id', {status: 409})
-        : new Response('Not a recovery record', {status: 400});
+        : result.error === 'viewer'
+          ? new Response('A viewer has no edits', {status: 403})
+          : new Response('Not a recovery record', {status: 400});
   }
   return new Response('Method not allowed', {status: 405});
 }

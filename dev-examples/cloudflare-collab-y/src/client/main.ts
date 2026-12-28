@@ -858,6 +858,8 @@ function connectRecord(
         carried.dispose();
         hasUnsentEdits = isUnsent;
         putBack(carried, current);
+        // The fields were not on the page when the others' cursors came.
+        onAwareness();
       }
     }
   };

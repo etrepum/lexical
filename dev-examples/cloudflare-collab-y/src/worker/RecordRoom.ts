@@ -155,7 +155,7 @@ const MAX_UPLOAD_FIELDS = 100;
  */
 export type RecoveryResult =
   | {readonly acknowledgement: YRecordAcknowledgement}
-  | {readonly error: 'invalid' | 'full' | 'collision'};
+  | {readonly error: 'invalid' | 'full' | 'collision' | 'viewer'};
 /** How much of each field's text the record page lists for a recovery. */
 const RECOVERY_TEXT_LENGTH = 2000;
 
@@ -911,6 +911,15 @@ export class RecordRoom extends DurableObject<Env> {
     }
   }
 
+  /** Whether `user` ever opened the record with a role that may edit it. */
+  private hasWritten(user: string): boolean {
+    return (
+      this.sql
+        .exec('SELECT 1 FROM writers WHERE user = ? LIMIT 1', user)
+        .toArray().length > 0
+    );
+  }
+
   private readForCheck(): Uint8Array {
     try {
       return this.readStored()!;
@@ -1148,8 +1157,8 @@ export class RecordRoom extends DurableObject<Env> {
    * Stores a stale page's edits as a `handoff` recovery record (RPC from
    * the Worker), and returns its acknowledgement, which the page checks
    * before it drops them, or why it was refused: not an upload (invalid),
-   * the room's limits (full), or another upload under the same id
-   * (collision).
+   * the room's limits (full), another upload under the same id
+   * (collision), or a user who never could edit the record (viewer).
    */
   async storeRecovery(
     body: ArrayBuffer,
@@ -1157,6 +1166,10 @@ export class RecordRoom extends DurableObject<Env> {
   ): Promise<RecoveryResult> {
     if (this.recordId === null) {
       return {error: 'invalid'};
+    }
+    if (!mayEditAny(session.role) && !this.hasWritten(session.name)) {
+      // One who could, and is a viewer since, still has edits to hand off.
+      return {error: 'viewer'};
     }
     let upload: unknown;
     try {
