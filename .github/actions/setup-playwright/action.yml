@@ -101,12 +101,12 @@ runs:
       id: playwright-cache
       with:
         path: ${{ steps.vars.outputs.cache_playwright_path }}
-        key: playwright-v2-${{ inputs.node-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        key: playwright-v3-${{ runner.os == 'macOS' && 'all' || 'chromium-firefox' }}-${{ inputs.node-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
         fail-on-cache-miss: ${{ inputs.fail-on-cache-miss }}
     - name: Install playwright
       shell: bash
       run: |
-        pnpm exec playwright install
+        pnpm exec playwright install ${{ runner.os == 'macOS' && '' || 'chromium firefox' }}
         pnpm exec playwright install --list
     - name: Save playwright to cache
       if: steps.playwright-cache.outputs.cache-hit != 'true'
