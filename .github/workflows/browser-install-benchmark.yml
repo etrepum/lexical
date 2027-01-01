@@ -1,0 +1,71 @@
+name: Fork browser installation benchmark
+
+on:
+  push:
+    branches: [codex/browser-install-hosted-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  cold:
+    if: github.repository == 'etrepum/lexical'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+        variant: [baseline, candidate]
+    runs-on: ${{ matrix.os }}
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browser-benchmark
+      BENCH_VARIANT: ${{ matrix.variant }}
+      BENCH_PHASE: cold
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          node-version: 24.x
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install-deps chromium firefox
+      - name: Cold install and browser smoke
+        run: node scripts/benchmarks/browser-install.mjs
+      - uses: actions/cache/save@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: browser-benchmark-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.variant }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cold-${{ matrix.os }}-${{ matrix.variant }}
+          path: browser-benchmark.jsonl
+  warm:
+    needs: cold
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+        variant: [baseline, candidate]
+    runs-on: ${{ matrix.os }}
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browser-benchmark
+      BENCH_VARIANT: ${{ matrix.variant }}
+      BENCH_PHASE: warm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-pnpm
+        with:
+          node-version: 24.x
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install-deps chromium firefox
+      - uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.PLAYWRIGHT_BROWSERS_PATH }}
+          key: browser-benchmark-${{ github.run_id }}-${{ matrix.os }}-${{ matrix.variant }}
+          fail-on-cache-miss: true
+      - name: Warm install and browser smoke
+        run: node scripts/benchmarks/browser-install.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: warm-${{ matrix.os }}-${{ matrix.variant }}
+          path: browser-benchmark.jsonl
