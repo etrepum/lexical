@@ -17,7 +17,7 @@ jobs:
         variant: [baseline, candidate]
     runs-on: ${{ matrix.os }}
     env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browser-benchmark
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.browser-benchmark
       BENCH_VARIANT: ${{ matrix.variant }}
       BENCH_PHASE: cold
     steps:
@@ -47,7 +47,7 @@ jobs:
         variant: [baseline, candidate]
     runs-on: ${{ matrix.os }}
     env:
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browser-benchmark
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.browser-benchmark
       BENCH_VARIANT: ${{ matrix.variant }}
       BENCH_PHASE: warm
     steps:
